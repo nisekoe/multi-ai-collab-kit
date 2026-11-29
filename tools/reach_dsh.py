@@ -72,6 +72,7 @@ except Exception:  # noqa: BLE001
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ask_card  # noqa: E402
 import channel_params as CP  # noqa: E402
+import dsh_draft  # noqa: E402
 import msg_envelope as ME  # noqa: E402
 
 import delivery_receipt as DR  # noqa: E402  回执：送到没、为什么没送到
@@ -100,14 +101,7 @@ def _ask_desktop_via_card(m: dict, got: dict, timeout: float = 300.0) -> dict | 
             "title": "其他操作" if cands else "当前没有活跃的 DSH 窗口（%s）" % err_reason,
             "kind": "session",
             "options": [
-                {
-                    "id": "__new__:dsh",
-                    "label": "＋ 一键在 DSH 新建对话并投递",
-                    "description": "优先通过港湾直接建新会话并投递；若港湾未就绪则拉起 DSH 到前台",
-                    "tags": ["新建"],
-                    "action": "new_window",
-                    "app": "dsh",
-                },
+                dsh_draft.build_new_session_option(m, cands),
                 {
                     "id": "__rescan__",
                     "label": "我已在 DSH 打开新窗口，重新扫描并投递",

@@ -127,6 +127,7 @@ def _answer_on_desktop(rec: dict, idx: int, draft_prompt: str) -> None:
             try:
                 res = dsh_draft.request_new_session_from_channel(
                     cwd=str(option.get("cwd") or ""),
+                    workspace_id=str(option.get("workspace_id") or ""),
                     agent_preset=str(option.get("agent_preset") or ""),
                 )
             except (OSError, ValueError):
