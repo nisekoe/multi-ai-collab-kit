@@ -1334,24 +1334,46 @@ class RemoteBridge:
 
     # ── Verify / Ack / Collect / Archive ─────────────────────────────────
 
-    def _task_known_message_ids(self, task_id: str) -> set[str]:
+    def _task_pending_message_ids(self, task_id: str, rev: str = "") -> set[str]:
+        """Return ONLY unresolved/unknown Message-IDs bound to ``task_id`` (and ``rev``)."""
+        pending: set[str] = set()
+        for intent in self.unresolved_intents(task_id):
+            if rev and str(intent.get("rev") or "") != rev:
+                continue
+            mid = smtp_bell.normalize_message_id(str(intent.get("message_id") or ""))
+            if mid:
+                pending.add(mid)
+        row = self.latest_tasks().get(task_id)
+        if row and row.get("state") == "send_unknown":
+            if not rev or str(row.get("rev") or "") == rev:
+                mid = smtp_bell.normalize_message_id(str(row.get("message_id") or ""))
+                if mid:
+                    pending.add(mid)
+        return pending
+
+    def _task_known_message_ids(self, task_id: str, rev: str = "") -> set[str]:
         known: set[str] = set()
         row = self.latest_tasks().get(task_id)
-        if row and row.get("message_id"):
+        if row and row.get("message_id") and (not rev or str(row.get("rev") or "") == rev):
             known.add(smtp_bell.normalize_message_id(str(row["message_id"])))
         for intent in read_jsonl(self.intents_log):
             if intent.get("task_id") == task_id and intent.get("message_id"):
-                known.add(smtp_bell.normalize_message_id(str(intent["message_id"])))
+                if not rev or str(intent.get("rev") or "") == rev:
+                    known.add(smtp_bell.normalize_message_id(str(intent["message_id"])))
         for srow in read_jsonl(self.send_log):
             if srow.get("task_id") == task_id and srow.get("message_id"):
-                known.add(smtp_bell.normalize_message_id(str(srow["message_id"])))
+                if not rev or str(srow.get("rev") or "") == rev:
+                    known.add(smtp_bell.normalize_message_id(str(srow["message_id"])))
         return {m for m in known if m}
 
-    def verify(self, *, message_id: str, task_id: str = "") -> dict[str, Any]:
+    def verify(self, *, message_id: str, task_id: str = "", rev: str = "") -> dict[str, Any]:
         """Verify an exact Message-ID in IMAP to resolve an ``unknown``/pending send.
 
-        When ``task_id`` is provided, ``message_id`` MUST belong to that task's recorded
-        intent or attempt; an unrelated inbox Message-ID is strictly rejected.
+        When ``task_id`` is provided, ``message_id`` MUST match the specific target
+        revision's recorded attempt (defaulting to the latest revision). If the task
+        is in ``send_unknown`` or has unresolved intents, ONLY an unresolved Message-ID
+        for that revision can reconcile it — an older resolved revision's ID (e.g. r1)
+        is strictly rejected and can NEVER promote a newer unknown revision (e.g. r2).
         """
         if self.bell is None:
             raise BridgeError("未配置 BellProvider，无法执行回查")
@@ -1359,21 +1381,34 @@ class RemoteBridge:
         if not norm_mid:
             raise ValidationError("message_id 不能为空")
 
+        target_rev = rev
+        pending_for_rev: set[str] = set()
         if task_id:
-            known = self._task_known_message_ids(task_id)
-            if not known or norm_mid not in known:
-                raise ValidationError(
-                    f"message_id={message_id} 不属于任务 {task_id} 的已登记发信意图，拒绝误关联。"
-                )
+            row = self.latest_tasks().get(task_id)
+            if not target_rev and row:
+                target_rev = str(row.get("rev") or "")
+            pending_for_rev = self._task_pending_message_ids(task_id, rev=target_rev)
+            if pending_for_rev:
+                if norm_mid not in pending_for_rev:
+                    raise ValidationError(
+                        f"message_id={message_id} 不属于任务 {task_id} 修订 {target_rev or 'latest'} "
+                        "当前未决/unknown 发送尝试，拒绝串修订误推进。"
+                    )
+            else:
+                known = self._task_known_message_ids(task_id, rev=target_rev)
+                if not known or norm_mid not in known:
+                    raise ValidationError(
+                        f"message_id={message_id} 不属于任务 {task_id} 修订 {target_rev or 'latest'} "
+                        "的已登记发信意图，拒绝误关联。"
+                    )
 
         res = self.bell.verify_message_id(message_id)
-        if res.get("ok") and res.get("found") and task_id:
-            tasks = self.latest_tasks()
-            row = tasks.get(task_id)
-            if row and (row.get("state") == "send_unknown" or self.unresolved_intents(task_id)):
+        if res.get("ok") and res.get("found") and task_id and norm_mid in pending_for_rev:
+            row = self.latest_tasks().get(task_id)
+            if row:
                 self._record_transition({
                     "task_id": task_id,
-                    "rev": row.get("rev", "r1"),
+                    "rev": target_rev or row.get("rev", "r1"),
                     "trace_id": row.get("trace_id"),
                     "message_id": message_id,
                     "channel": row.get("channel", "drive"),
@@ -1660,6 +1695,7 @@ def _build_cli() -> argparse.ArgumentParser:
     v = sub.add_parser("verify", help="Verify exact Message-ID in IMAP to reconcile unknown sends")
     v.add_argument("--message-id", required=True)
     v.add_argument("--task-id", default="")
+    v.add_argument("--rev", default="")
 
     a = sub.add_parser("ack", help="Mark a trace_id as acked/consumed with evidence")
     a.add_argument("--trace-id", required=True)
@@ -1705,7 +1741,7 @@ def main(argv: Sequence[str] | None = None, *, bell: BellProvider | None = None)
             allow_oversize=args.allow_oversize,
         )
     elif args.cmd == "verify":
-        out = bridge.verify(message_id=args.message_id, task_id=args.task_id)
+        out = bridge.verify(message_id=args.message_id, task_id=args.task_id, rev=args.rev)
     elif args.cmd == "ack":
         out = bridge.ack(trace_id=args.trace_id, by=args.by, evidence=args.evidence)
     elif args.cmd == "collect":

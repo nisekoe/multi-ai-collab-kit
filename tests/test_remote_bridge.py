@@ -390,6 +390,38 @@ class TestRemoteBridge(unittest.TestCase):
         self.assertEqual(self.bridge.latest_tasks()[res["task_id"]]["state"], "belled")
         self.assertEqual(self.bridge.unresolved_intents(res["task_id"]), [])
 
+    def test_verify_cannot_use_r1_message_id_to_promote_unknown_r2(self) -> None:
+        tid = "20261201-0658-review-revs"
+        f = self._make_sample_file("rev.md", "revision 1")
+        r1 = self.bridge.handoff(task_id=tid, objective="Rev 1", files=[f], wait_override=0)
+        self.assertEqual(r1["rev"], "r1")
+        self.assertEqual(r1["state"], "belled")
+        r1_mid = r1["message_id"]
+
+        # Now r2 hits post-DATA unknown
+        f.write_text("revision 2", encoding="utf-8")
+        self.bell.mode = "unknown"
+        r2 = self.bridge.handoff(task_id=tid, objective="Rev 2", files=[f], new_revision=True, wait_override=0)
+        self.assertEqual(r2["rev"], "r2")
+        self.assertEqual(r2["state"], "send_unknown")
+        r2_mid = r2["message_id"]
+        self.assertNotEqual(r1_mid, r2_mid)
+
+        # Trying to verify r2 using r1's already-in-inbox Message-ID MUST BE REJECTED!
+        with self.assertRaises(rb.ValidationError):
+            self.bridge.verify(message_id=r1_mid, task_id=tid)
+        self.assertEqual(self.bridge.latest_tasks()[tid]["state"], "send_unknown")
+        self.assertEqual(self.bridge.latest_tasks()[tid]["message_id"], r2_mid)
+        self.assertEqual(len(self.bridge.unresolved_intents(tid)), 1)
+
+        # Only r2's actual Message-ID reconciles r2 and clears unresolved_intents!
+        self.bell.inbox_mids.add(r2_mid)
+        ok = self.bridge.verify(message_id=r2_mid, task_id=tid)
+        self.assertTrue(ok["found"])
+        self.assertEqual(self.bridge.latest_tasks()[tid]["state"], "belled")
+        self.assertEqual(self.bridge.latest_tasks()[tid]["message_id"], r2_mid)
+        self.assertEqual(self.bridge.unresolved_intents(tid), [])
+
     def test_pending_crash_intent_blocks_resend_until_verified(self) -> None:
         # Simulate crash after writing WAL intent (no send_log entry written yet)
         tid = "20261201-0645-review-crash"
