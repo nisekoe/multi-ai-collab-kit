@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "channel": "stable",
-  "releasedAt": "2026-11-30",
+  "releasedAt": "2026-12-01",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-0.8.1.zip",
-      "sha256": "3ba5764e00ffbb3e9070ce69bec3180ec37327f43c4ac6290aaf1274f69e6ea1",
-      "size": 249805
+      "name": "kit-0.8.2.zip",
+      "sha256": "ab8433dcf18b1ae40d883ea8a4bff642190db5f51291fb89465844d66c10353b",
+      "size": 258939
     }
   ],
   "plugins": [],
-  "notes": "Codex 冷启动草稿补发、DSH 新会话工作区钉住与默认模型展示、safe_write 支持 .bat/.cmd 强制 CRLF"
+  "notes": "Porta 选窗卡片新建窗口、空窗首投默认模型解析与错误步防假绿（退出码 8/9）"
 }

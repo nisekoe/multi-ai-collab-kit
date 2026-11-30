@@ -46,6 +46,8 @@ EXIT_AMBIGUOUS = 4            # 歧义需点名（或列表截断禁自动放行
 EXIT_DELIVER_VERIFY_FAIL = 5  # 投后核验失败
 EXIT_TARGET_INVALID = 6       # 目标不合格（归档 / 冷 / 受保护 / 误传 trajectoryId / projectId 漂移）
 EXIT_BUSY = 7                 # 正忙（RUNNING 或 60s 内刚有用户输入）
+EXIT_MODEL_RESOLVE_FAIL = 8   # 空窗未指定模型且取默认模型失败（禁静默降级）
+EXIT_AGENT_ERROR = 9          # 投递后本轮 tail 出现 CORTEX_STEP_TYPE_ERROR_MESSAGE
 EXIT_USER_CANCELLED = 10      # 用户在选窗卡中点取消
 
 # ── Porta 协议常量（对齐 conversations.ts） ────────────────────────────────
@@ -61,6 +63,7 @@ STATUS_UNLOADED = "CASCADE_RUN_STATUS_UNLOADED"
 
 STEP_USER_INPUT = "CORTEX_STEP_TYPE_USER_INPUT"
 STEP_PLANNER_RESPONSE = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+STEP_ERROR_MESSAGE = "CORTEX_STEP_TYPE_ERROR_MESSAGE"
 STEP_STATUS_DONE = "CORTEX_STEP_STATUS_DONE"
 
 # 与 tools/msg_envelope.py 保持一致的 ORIGIN / 信封正则
@@ -485,7 +488,7 @@ class PortaHttpClient:
         self,
         base_url: str = DEFAULT_PORTA_BASE,
         target_app: str = "",
-        timeout: float = 10.0,
+        timeout: float = 30.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.target_app = target_app.strip()
@@ -499,16 +502,34 @@ class PortaHttpClient:
             h["x-porta-target-app"] = self.target_app
         return h
 
+    def _is_loopback(self) -> bool:
+        try:
+            host = (urllib.parse.urlparse(self.base_url).hostname or "").lower()
+            return host in ("127.0.0.1", "localhost", "::1")
+        except Exception:
+            return False
+
     def _request_json(
-        self, method: str, path: str, payload: Optional[Dict[str, Any]] = None
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         url = self.base_url + path
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(
             url, data=data, headers=self._headers(json_body=payload is not None), method=method
         )
+        eff_timeout = self.timeout if timeout is None else float(timeout)
+        open_fn = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+            if self._is_loopback()
+            else urllib.request.urlopen
+        )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with open_fn(req, timeout=eff_timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 parsed = json.loads(raw) if raw.strip() else {}
                 return int(resp.status), parsed if isinstance(parsed, dict) else {"data": parsed}
@@ -530,19 +551,29 @@ class PortaHttpClient:
         _, data = self._request_json("GET", "/api/conversations")
         return data
 
+    def get_models(self, timeout: float = 30.0) -> Dict[str, Any]:
+        _, data = self._request_json("GET", "/api/models", timeout=max(float(timeout), float(self.timeout)))
+        return data
+
     def get_steps_tail(self, conv_id: str, tail: int = 12) -> Dict[str, Any]:
         safe_id = urllib.parse.quote(conv_id, safe="")
         _, data = self._request_json("GET", f"/api/conversations/{safe_id}/steps?tail={int(tail)}")
         return data
 
     def post_message(
-        self, conv_id: str, text: str, client_message_id: str
+        self,
+        conv_id: str,
+        text: str,
+        client_message_id: str,
+        model: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         safe_id = urllib.parse.quote(conv_id, safe="")
-        payload = {
+        payload: Dict[str, Any] = {
             "items": [{"text": text}],
             "clientMessageId": client_message_id,
         }
+        if model:
+            payload["model"] = model
         return self._request_json("POST", f"/api/conversations/{safe_id}/messages", payload=payload)
 
 
@@ -1117,15 +1148,69 @@ class PortaAdapter:
             return ""
         return str(pr.get("response") or pr.get("modifiedResponse") or "").strip()
 
+    @staticmethod
+    def _extract_error_message(step: Dict[str, Any]) -> str:
+        """提取 CORTEX_STEP_TYPE_ERROR_MESSAGE 中的原始 shortError（尽量保真不改写）。"""
+        em = step.get("errorMessage")
+        if isinstance(em, dict):
+            err = em.get("error")
+            if isinstance(err, dict):
+                for key in ("shortError", "modelErrorMessage", "userErrorMessage", "message", "fullError"):
+                    val = err.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+            for key in ("shortError", "message", "text"):
+                val = em.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        elif isinstance(em, str) and em.strip():
+            return em.strip()
+        return STEP_ERROR_MESSAGE
+
+    def _resolve_default_model(self) -> Tuple[Optional[str], str]:
+        """为空窗向 Porta /api/models 解析默认模型；失败必须明确返回错误，严禁静默降级。"""
+        if not hasattr(self.client, "get_models"):
+            return None, "client_missing_get_models"
+        try:
+            data = self.client.get_models()
+        except Exception as exc:  # noqa: BLE001
+            return None, f"get_models_failed: {exc}"
+        if not isinstance(data, dict):
+            return None, "invalid_models_payload"
+
+        default_cfg = data.get("defaultOverrideModelConfig")
+        if isinstance(default_cfg, dict):
+            moa = default_cfg.get("modelOrAlias")
+            if isinstance(moa, dict):
+                m = str(moa.get("model") or "").strip()
+                if m:
+                    return m, "defaultOverrideModelConfig"
+
+        configs = data.get("clientModelConfigs")
+        if isinstance(configs, list):
+            recommended = [c for c in configs if isinstance(c, dict) and c.get("isRecommended") is True]
+            for pool in (recommended, configs):
+                for item in pool:
+                    if not isinstance(item, dict):
+                        continue
+                    moa = item.get("modelOrAlias")
+                    if isinstance(moa, dict):
+                        m = str(moa.get("model") or "").strip()
+                        if m:
+                            return m, "clientModelConfigs"
+
+        return None, "default_model_empty_in_response"
+
     def _inspect_delivery_steps(
         self,
         conv_id: str,
         pre_step: int,
         body_fingerprint: str,
         client_message_id: str,
-        tail: int = 16,
+        # 默认扫描本轮末尾 24 步假设；若极端单轮工具调用超多导致错误步被顶出尾部，需按需调大 tail
+        tail: int = 24,
     ) -> Dict[str, Any]:
-        """查 /steps?tail= 核实正文指纹是否真的落盘（防旁人打字 stepCount 假阳性）以及是否已有新回复。"""
+        """查 /steps?tail= 核实正文指纹是否落盘、是否已有新回复，以及本轮新增步中是否出现 ERROR_MESSAGE。"""
         data = self.client.get_steps_tail(conv_id, tail=tail)
         offset = int(data.get("offset") or 0)
         step_count = int(data.get("stepCount") or 0)
@@ -1157,6 +1242,31 @@ class PortaAdapter:
                 matched_fp = True
                 matched_cid = False  # 仅同文待核：桥层按 association_missing 分流，不产证据
 
+        # 扫描本轮 tail 内（abs_idx >= pre_step）所有 ERROR_MESSAGE，不限于紧跟 USER_INPUT 的那一条
+        error_step_idx: Optional[int] = None
+        short_error = ""
+        fallback_err_idx: Optional[int] = None
+        fallback_err_msg = ""
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            abs_idx = offset + i
+            if abs_idx < pre_step:
+                continue
+            if step.get("type") != STEP_ERROR_MESSAGE:
+                continue
+            msg = self._extract_error_message(step)
+            if matched_user_idx is not None and abs_idx > matched_user_idx:
+                if error_step_idx is None:
+                    error_step_idx = abs_idx
+                    short_error = msg
+            elif fallback_err_idx is None:
+                fallback_err_idx = abs_idx
+                fallback_err_msg = msg
+        if error_step_idx is None and fallback_err_idx is not None:
+            error_step_idx = fallback_err_idx
+            short_error = fallback_err_msg
+
         reply_idx: Optional[int] = None
         reply_text = ""
         if matched_user_idx is not None:
@@ -1180,6 +1290,8 @@ class PortaAdapter:
             "replyStepIndex": reply_idx,
             "replyHead": reply_text[:160],
             "hasReply": bool(reply_text),
+            "errorStepIndex": error_step_idx,
+            "shortError": short_error,
         }
 
     def deliver(self, conv_id: str, text: str, **options) -> Tuple[int, Dict[str, Any]]:
@@ -1189,18 +1301,33 @@ class PortaAdapter:
             return code, info
 
         http = info.get("http") or 0
-        landed = bool(info.get("matchedBodyFingerprint"))
         stage = info.get("stage")
-        rejected = stage in {"validate", "binding_check", "final_reverify", "envelope_check"}
+        has_agent_error = (stage == "agent_error") or (info.get("error_step_index") is not None)
+        landed = bool(info.get("matchedBodyFingerprint")) and not has_agent_error
+        rejected = stage in {
+            "validate",
+            "binding_check",
+            "final_reverify",
+            "envelope_check",
+            "model_resolve",
+            "agent_error",
+        }
         rejected = rejected or (stage == "verify_target" and code != EXIT_ENV)
         rejected = rejected or (400 <= http < 500 and http != 408)
+        err_token = (
+            (info.get("shortError") or info.get("reason"))
+            if has_agent_error
+            else (info.get("reason") if rejected else None)
+        )
         info.update(receipt_tri.report(
             "porta", conv_id, landed=landed, accepted=True if 200 <= http < 300 else None,
-            reply=bool(info.get("replyStepIndex") is not None),
-            error=info.get("reason") if rejected else None, reason=info.get("reason") or "",
+            reply=bool(info.get("replyStepIndex") is not None) and not has_agent_error,
+            error=err_token, reason=info.get("reason") or "",
         ))
         if landed:
             info["verified"] = True
+        elif has_agent_error or stage == "model_resolve":
+            info["verified"] = False
         return code, info
 
     def _deliver_impl(
@@ -1226,6 +1353,7 @@ class PortaAdapter:
         confirmed_basis: str = "",
         task: Optional[Dict[str, Any]] = None,
         auto_tier: bool = True,
+        model: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         """投递前二次 verify_target → 强制 ORIGIN 幂等＋clientMessageId → 投后 /steps?tail= 真核验。
         expected_host/role/cwd＝选中键完整地址（GPT桥复审#2）：在真正用于 POST 的这次快照上终验，dry-run 同闸。"""
@@ -1331,6 +1459,36 @@ class PortaAdapter:
         cid = new_client_message_id()
         pre_step = int(cand.meta.get("stepCount") or 0)
 
+        # 模型决策：老窗（pre_step > 0）一律不强传 model，仅在空窗或显式指定时传；空窗取默认失败严禁静默降级
+        explicit_model = (model or "").strip()
+        model_used: Optional[str] = None
+        if explicit_model:
+            model_used = explicit_model
+        elif pre_step == 0:
+            resolved_model, resolve_detail = self._resolve_default_model()
+            if not resolved_model:
+                return EXIT_MODEL_RESOLVE_FAIL, {
+                    "at": _iso_stamp(self._now()),
+                    "ok": False,
+                    "code": EXIT_MODEL_RESOLVE_FAIL,
+                    "stage": "model_resolve",
+                    "reason": "default_model_resolve_failed",
+                    "detail": resolve_detail,
+                    "leg": self.LEG,
+                    "hostId": cand.hostId,
+                    "convId": cand.id,
+                    "title": cand.title,
+                    "cwd": cand.cwd,
+                    "role": cand.role,
+                    "peerAgent": peer_agent,
+                    "clientMessageId": cid,
+                    "preStep": pre_step,
+                    "model_used": None,
+                    "error_step_index": None,
+                    "shortError": "",
+                }
+            model_used = resolved_model
+
         base_receipt: Dict[str, Any] = {
             "at": _iso_stamp(self._now()),
             "leg": self.LEG,
@@ -1345,6 +1503,9 @@ class PortaAdapter:
             "chars": len(wrapped),
             "truncated": cand.truncated,
             "bindingVerdict": chk.get("reason"),
+            "model_used": model_used,
+            "error_step_index": None,
+            "shortError": "",
         }
         if tier_filled:
             base_receipt["tierTagAutoFilled"] = True
@@ -1370,7 +1531,10 @@ class PortaAdapter:
             )
 
         try:
-            http_status, resp = self.client.post_message(cand.id, wrapped, cid)
+            if model_used:
+                http_status, resp = self.client.post_message(cand.id, wrapped, cid, model=model_used)
+            else:
+                http_status, resp = self.client.post_message(cand.id, wrapped, cid)
         except PortaHttpError as exc:
             return EXIT_DELIVER_VERIFY_FAIL, dict(
                 base_receipt,
@@ -1393,10 +1557,11 @@ class PortaAdapter:
                 detail=str(resp)[:200],
             )
 
-        # 投后有界轮询：核 stepCount 增长 ＋ /steps?tail= 命中正文指纹（排除旁人打字假阳性）
+        # 投后有界轮询：核 stepCount 增长 ＋ /steps?tail= 命中正文指纹 ＋ 全量扫本轮 ERROR_MESSAGE
         deadline = self._now() + max(0.0, float(poll_timeout_sec))
         last_check: Dict[str, Any] = {}
         latest_status = ""
+        no_wait_settled = False
         while True:
             try:
                 last_check = self._inspect_delivery_steps(cand.id, pre_step, body_fp, cid)
@@ -1411,9 +1576,39 @@ class PortaAdapter:
             step_grew = int(last_check.get("stepCount") or 0) > pre_step
             fp_hit = bool(last_check.get("matchedBodyFingerprint"))
             has_reply = bool(last_check.get("hasReply"))
+            err_idx = last_check.get("errorStepIndex")
+            err_msg = str(last_check.get("shortError") or "")
+
+            if err_idx is not None:
+                return EXIT_AGENT_ERROR, dict(
+                    base_receipt,
+                    ok=False,
+                    code=EXIT_AGENT_ERROR,
+                    stage="agent_error",
+                    reason="agent_execution_error",
+                    http=http_status,
+                    postStep=last_check.get("stepCount"),
+                    userStepIndex=last_check.get("userStepIndex"),
+                    matchedBodyFingerprint=fp_hit,
+                    matchedClientMessageId=bool(last_check.get("matchedClientMessageId")),
+                    error_step_index=err_idx,
+                    shortError=err_msg,
+                    postStatus=latest_status,
+                    detail=f"目标会话步序 #{err_idx} 出现 ERROR_MESSAGE: {err_msg}",
+                )
 
             if step_grew and fp_hit:
-                if (not wait_for_reply) or (has_reply and latest_status in ("idle", "busy_recent", "")):
+                if not wait_for_reply:
+                    # 仅看到 USER_INPUT 一条且尚未复查时，做一次短延迟复查，拦截百毫秒内即炸的启动错误步
+                    if (
+                        not has_reply
+                        and not no_wait_settled
+                        and int(last_check.get("stepCount") or 0) == pre_step + 1
+                        and self._now() < deadline
+                    ):
+                        no_wait_settled = True
+                        self._sleep(min(0.5, float(poll_interval_sec)))
+                        continue
                     return EXIT_OK, dict(
                         base_receipt,
                         ok=True,
@@ -1429,14 +1624,49 @@ class PortaAdapter:
                         replyHead=last_check.get("replyHead", ""),
                         postStatus=latest_status,
                     )
+                if has_reply and latest_status in ("idle", "busy_recent", ""):
+                    return EXIT_OK, dict(
+                        base_receipt,
+                        ok=True,
+                        code=EXIT_OK,
+                        stage="verified",
+                        reason="delivered_and_replied",
+                        http=http_status,
+                        postStep=last_check.get("stepCount"),
+                        userStepIndex=last_check.get("userStepIndex"),
+                        matchedBodyFingerprint=True,
+                        matchedClientMessageId=bool(last_check.get("matchedClientMessageId")),
+                        replyStepIndex=last_check.get("replyStepIndex"),
+                        replyHead=last_check.get("replyHead", ""),
+                        postStatus=latest_status,
+                    )
 
             if self._now() >= deadline:
                 break
             self._sleep(poll_interval_sec)
 
-        # 超时分流：已确认落盘且在跑 → 明确告知勿重投；未命中正文指纹（即使 stepCount 涨了）→ 判失败！
+        # 超时分流：先查错误步，再看是否已确认落盘且在跑；未命中正文指纹（即使 stepCount 涨了）→ 判失败！
         step_grew = int(last_check.get("stepCount") or 0) > pre_step
         fp_hit = bool(last_check.get("matchedBodyFingerprint"))
+        if last_check.get("errorStepIndex") is not None:
+            err_idx = last_check.get("errorStepIndex")
+            err_msg = str(last_check.get("shortError") or "")
+            return EXIT_AGENT_ERROR, dict(
+                base_receipt,
+                ok=False,
+                code=EXIT_AGENT_ERROR,
+                stage="agent_error",
+                reason="agent_execution_error",
+                http=http_status,
+                postStep=last_check.get("stepCount"),
+                userStepIndex=last_check.get("userStepIndex"),
+                matchedBodyFingerprint=fp_hit,
+                matchedClientMessageId=bool(last_check.get("matchedClientMessageId")),
+                error_step_index=err_idx,
+                shortError=err_msg,
+                postStatus=latest_status,
+                detail=f"目标会话步序 #{err_idx} 出现 ERROR_MESSAGE: {err_msg}",
+            )
         if step_grew and fp_hit:
             return EXIT_OK, dict(
                 base_receipt,

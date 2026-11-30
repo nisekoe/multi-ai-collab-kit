@@ -1,5 +1,15 @@
 # 变更记录
 
+## 0.8.2（2026-12-01）
+
+- **Porta 选窗卡片「新建窗口」与冷启动超时加固**：
+  - `tools/ask_card.py`：`--from-porta` 卡片顶部默认增加「新建窗口」分组（「＋ 新建一个窗口」），点选后自动调 `POST /api/conversations` 创建新会话并继续投递；新增 `--new-workspace`（默认优先读 `PORTA_NEW_WORKSPACE`、其次已配置工作根或当前目录 URI）与 `--no-new` 参数；`/api/conversations` 与 `/api/projects` 超时分别提升至 `30s` / `10s`，loopback 请求绕过系统代理。
+- **Porta 空窗首投自动补默认模型与 `ERROR_MESSAGE` 防假绿**：
+  - `tools/porta_adapter.py`：`PortaHttpClient` 默认超时提升至 `30s` 并对 `127.0.0.1` / `localhost` / `::1` 自动绕过系统代理；新增 `get_models()`（`GET /api/models`）及 `post_message(..., model=...)`。
+  - 新增退出码 `8`（`EXIT_MODEL_RESOLVE_FAIL`：空窗未显式传模型且 `/api/models` 解析默认模型失败，严禁静默降级）与 `9`（`EXIT_AGENT_ERROR`：投后本轮新增步出现 `CORTEX_STEP_TYPE_ERROR_MESSAGE`）。
+  - 老窗（`pre_step > 0`）不强传 `model`，保留用户手选模型；空窗（`pre_step == 0`）自动从 `defaultOverrideModelConfig` / `clientModelConfigs` 解析默认模型；`_inspect_delivery_steps(..., tail=24)` 扫描本轮 `abs_idx >= pre_step` 全量错误步并带回原始 `shortError`，`--no-wait` 首次仅见单步 `USER_INPUT` 时做一次 `0.5s` 短复查；命中错误步时强制 `verified=False`、`status="refused"`，杜绝假绿。
+- **测试与文档**：新增 `tests/test_porta_adapter.py`（10 项空窗模型/错误步回归 ＋ 4 项 `ask_card` 新建窗口用例），并在 `docs/gate-coverage.md` 与 `README.md` 补充退出码 `8`/`9` 与已知边界说明。
+
 ## 0.8.1（2026-11-30）
 
 - **Codex 冷启动草稿补发与 DSH 新会话工作区钉住**（含 `a799411`）：

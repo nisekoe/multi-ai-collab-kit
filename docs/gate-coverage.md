@@ -35,3 +35,11 @@ python tools/send_codex.py --thread "<会话号>" --confirmed --text "预演正�
 - `unknown` 超时或缺少证据。机器结果写 `status: null` 和 `resultKnown: false`。
 
 可用 `DELIVERY_HISTORY` 指定记录路径。Codex 的 `--result-file` 还会输出本次机器结果。遇到 `queued` 或 `unknown` 时，先核对原窗口记录再决定是否重试。
+
+## Porta 退出码与已知边界
+
+- **`8`（`EXIT_MODEL_RESOLVE_FAIL`）**：空窗（`stepCount=0`）未显式指定 `model` 且向 Porta `/api/models` 解析默认模型失败；消息**未投出**（`0` 次 `post_message`），回执置 `status="refused"`、`verified=False`，严禁静默降级为不传 `model` 重投。
+- **`9`（`EXIT_AGENT_ERROR`）**：消息进入目标会话后，本轮新增步（`abs_idx >= pre_step`）出现 `CORTEX_STEP_TYPE_ERROR_MESSAGE`；回执强制置 `verified=False`、`status="refused"` 并带出 `error_step_index` 与 `shortError` 原文，防止只见 `USER_INPUT` 就判绿。
+- **已知边界**：
+  1. **非法自定义模型名**：若调用方显式传入不存在的模型名，宿主可能静默接受而不产生 `ERROR_MESSAGE`；本机制解决的是「空窗缺模型报错」与「后台显式报错步防假绿」，不负责校验任意自定义模型名是否合法。
+  2. **`tail=24` 步窗假设**：`_inspect_delivery_steps` 默认扫描末尾 `24` 步；若极端单轮工具调用超多导致错误步被顶出尾部，需按需调大 `tail`。

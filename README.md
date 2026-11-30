@@ -33,7 +33,7 @@ python tools/channel_params.py
    - 已归档会话、受保护工作区、选定后目录漂移的目标一律拒投；目标正忙或上一轮中断时不盲目排队。详见 [投递闸覆盖范围](docs/gate-coverage.md)。
 2. **三端活窗桥接**
    - **Codex CLI**：`send_codex.py` / `reach_gpt.py` / `codex_picker_adapter.py` / `route_policy.py`
-   - **IDE Antigravity（Porta）**：`porta_adapter.py`
+   - **IDE Antigravity（Porta）**：`porta_adapter.py`（支持空窗自动解析默认模型与 `ERROR_MESSAGE` 拦截，退出码 `8`/`9` 与已知边界见 [投递闸覆盖范围](docs/gate-coverage.md)）＋ `ask_card.py --from-porta`（卡片内支持直接新建窗口与一步直投）
    - **桌面端 DSH（Harbor）**：`reach_dsh.py` / `channel_params.py` / `session_identity.py` / `delivery_receipt.py` ＋ 宿主插件 [plugins/dsh-plugin-harbor](plugins/dsh-plugin-harbor)
    - 不必三端全装，只用其中任意两端也可独立工作。
 3. **ORIGIN 信任边界与消息信封**

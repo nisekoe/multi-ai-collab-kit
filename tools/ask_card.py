@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -114,9 +115,57 @@ def _porta_get(path: str, timeout: float) -> dict:
     return result
 
 
+NEW_ID = "__new__"
+
+
+def _default_new_workspace() -> str:
+    env_ws = (os.environ.get("PORTA_NEW_WORKSPACE") or "").strip()
+    if env_ws:
+        return env_ws
+    try:
+        root, _, _ = paths.resolve_root(for_write=False)
+        return root.resolve().as_uri()
+    except (paths.RootError, OSError):
+        return Path.cwd().resolve().as_uri()
+
+
+def _porta_post(path: str, obj: dict, timeout: float = 30.0) -> dict:
+    opener = build_opener(ProxyHandler({}))
+    req = Request(
+        f"http://127.0.0.1:3170{path}",
+        data=json.dumps(obj).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with opener.open(req, timeout=timeout) as response:
+        result = json.load(response)
+    if not isinstance(result, dict):
+        raise ValueError("Porta 创建窗口返回了无法识别的结果")
+    return result
+
+
+def new_window_option(workspace_uri: str) -> dict:
+    folder = workspace_uri.rstrip("/").split("/")[-1] or workspace_uri
+    return {
+        "id": NEW_ID,
+        "label": "＋ 新建一个窗口",
+        "description": f"在 {folder} 工作区新建（{workspace_uri}）",
+        "tags": ["新建"],
+    }
+
+
+def create_conversation(workspace_uri: str) -> str:
+    """按工作区新建一个 Porta 会话，返回 cascadeId。"""
+    data = _porta_post("/api/conversations", {"workspaceFolderAbsoluteUri": workspace_uri})
+    conv_id = str(data.get("cascadeId") or "")
+    if not conv_id:
+        raise ValueError("Porta 没有返回 cascadeId")
+    return conv_id
+
+
 def _project_titles() -> dict:
     try:
-        projects = _porta_get("/api/projects", timeout=5)
+        projects = _porta_get("/api/projects", timeout=10)
     except (OSError, ValueError):
         projects = {}
     titles: dict[str, str] = {}
@@ -137,7 +186,7 @@ def _project_titles() -> dict:
 
 
 def porta_groups(limit_each: int = 6, *, binding: str = "") -> list[dict]:
-    summaries = _porta_get("/api/conversations", timeout=8).get("trajectorySummaries")
+    summaries = _porta_get("/api/conversations", timeout=30).get("trajectorySummaries")
     if not isinstance(summaries, dict):
         raise ValueError("Porta 没有返回对话清单")
     titles = _project_titles()
@@ -211,9 +260,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--peer-agent", default="desktop_bot", help="发件同僚名（配合 --send-file/--send-text）")
     parser.add_argument("--from-addr", default="", help="回程地址（配合 --send-file/--send-text）")
     parser.add_argument("--no-wait", action="store_true", help="投递后不等待对方回复")
+    parser.add_argument("--new-workspace", default="",
+                        help="卡片里「新建窗口」用的工作区 URI（默认取 PORTA_NEW_WORKSPACE / 已配置工作根 / 当前目录）")
+    parser.add_argument("--no-new", action="store_true",
+                        help="卡片里不给「新建窗口」选项（默认提供，三端统一）")
     args = parser.parse_args(argv)
+    new_workspace = args.new_workspace.strip() or _default_new_workspace()
     try:
         groups = porta_groups(binding=args.binding)
+        if not args.no_new:
+            groups = [{"title": "新建窗口", "kind": "action",
+                       "options": [new_window_option(new_workspace)]}] + groups
         if not groups:
             print("没有候选，不出卡。", file=sys.stderr)
             return 3
@@ -223,8 +280,17 @@ def main(argv: list[str] | None = None) -> int:
         return 5
     if selected is None:
         return 5
+    target = selected["id"]
+    if target == NEW_ID:
+        try:
+            target = create_conversation(new_workspace)
+        except (OSError, ValueError) as exc:
+            print(f"新建窗口失败：{exc}", file=sys.stderr)
+            return 5
     flat = [item for group in groups for item in group["options"]]
-    out = {"choice": flat.index(selected), "option": selected["label"], "target": selected["id"]}
+    out = {"choice": flat.index(selected), "option": selected["label"], "target": target}
+    if target != selected["id"]:
+        out["created"] = target
     body = args.send_text or ""
     if args.send_file:
         body = Path(args.send_file).read_text(encoding="utf-8-sig")
@@ -232,10 +298,10 @@ def main(argv: list[str] | None = None) -> int:
         import porta_adapter
         adapter = porta_adapter.PortaAdapter()
         code, info = adapter.deliver(
-            selected["id"],
+            target,
             body,
             peer_agent=args.peer_agent,
-            binding=args.binding or selected["id"],
+            binding=args.binding or target,
             from_addr=args.from_addr or None,
             confirmed=True,
             confirmed_by="card_pick",
