@@ -8,16 +8,20 @@ Bridges local multi-AI workspaces with cloud/web AI agents that cannot listen on
 Core guarantees:
 - Task Bundle layout: ``active/<task_id>/r<N>/`` with payload written first and
   ``manifest.json`` written atomically LAST (schema_version=1).
-- Immutable revisions: same task_id + same content digest skips idempotently; same task_id
-  + different content refuses unless ``new_revision=True`` (allocates ``r2``, never
-  overwrites ``r1``).
-- Single-entry dual-channel routing: ``drive`` (synced cloud folder + doorbell) vs
-  ``manual`` (local manual inbox for oversized/video payloads), sharing one task ledger.
-- Cross-process file lock guarding throttle gap, 5h/daily send budgets (with exempt kinds
-  isolated from ordinary counters), 24h content dedup, and WAL send intents.
+- Split fingerprints: ``input_sha256`` (deterministic input digest for idempotency) and
+  ``content_sha256`` (rendered bundle files digest for integrity verification).
+- Immutable revisions & task locking: same task_id + same input_sha256 skips idempotently
+  once belled/acked/archived (or resumes cleanly if previously staged with ``--no-send``);
+  same task_id + different content refuses unless ``new_revision=True`` (allocates ``r2``,
+  never overwrites ``r1``).
+- Cross-channel fork protection: one ``task_id`` cannot fork into both ``drive`` and
+  ``manual`` channels, and any unresolved WAL intent or ``send_unknown`` blocks further
+  sends until reconciled via exact ``Message-ID`` ``verify``.
+- Pre-send fixed Message-ID in WAL (``send_intents.jsonl``) + PID-aware cross-process lock
+  (never steals a live holder's lock).
 - Strict ``receipt_tri`` alignment: SMTP/IMAP acceptance is at most ``queued``; post-DATA
-  ambiguity is ``unknown`` (stops auto-retry); only explicit evidence-backed ``ack`` or
-  verified ``collect`` advances to ``consumed``.
+  ambiguity is ``unknown``; only explicit evidence-backed ``ack`` or verified ``collect``
+  advances to ``consumed``.
 - Standard ``ORIGIN`` trust header on both ``brief.md`` and doorbell payloads.
 - Clean standalone import with zero host-specific paths or personal identifiers.
 
@@ -26,6 +30,7 @@ License: MIT.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import fnmatch
 import hashlib
 import json
@@ -48,6 +53,7 @@ if _TOOLS_DIR not in sys.path:
 
 import origin_envelope  # noqa: E402
 import receipt_tri  # noqa: E402
+import smtp_bell  # noqa: E402
 
 SCHEMA_VERSION = 1
 
@@ -85,6 +91,11 @@ WAIT_MIN_SEC = 25
 WAIT_PER_FILE_SEC = 5
 WAIT_CAP_SEC = 120
 EXEMPT_BUDGET_KINDS = frozenset({"daily", "scheduled_digest"})
+
+_FILE_URI_RE = re.compile(r"file:///[^\s\"'<>|)\]]+", re.IGNORECASE)
+_UNC_PATH_RE = re.compile(r"\\\\[A-Za-z0-9_.-]+\\[^\s\"'<>|)\]]+")
+_WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|)\]]+")
+_UNIX_HOME_RE = re.compile(r"/(?:Users|home)/[^/\s\"'<>|)\]]+(?:/[^\s\"'<>|)\]]*)?")
 
 
 class BridgeError(RuntimeError):
@@ -190,6 +201,18 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def compute_bundle_content_sha256(bundle_dir: Path, file_entries: Sequence[dict[str, Any]]) -> str:
+    """Deterministic digest of rendered bundle files ordered by ``rel_path``."""
+    h = hashlib.sha256()
+    for entry in sorted(file_entries, key=lambda e: str(e.get("rel_path") or "")):
+        rel = str(entry["rel_path"])
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update((bundle_dir / rel).read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -259,6 +282,20 @@ def _safe_rel_label(path: Path, base_dir: Path | None = None) -> str:
     return path.name
 
 
+def redact_local_paths(text: str) -> str:
+    """Replace Windows drive paths, UNC paths, file URIs, and user home paths inside text."""
+    def _keep_leaf(match: re.Match[str]) -> str:
+        raw = match.group(0).rstrip(".,;:")
+        leaf = re.split(r"[\\/]", raw)[-1]
+        return f"<LOCAL_PATH>/{leaf}" if leaf else "<LOCAL_PATH>"
+
+    out = _FILE_URI_RE.sub(_keep_leaf, text)
+    out = _UNC_PATH_RE.sub(_keep_leaf, out)
+    out = _WIN_ABS_PATH_RE.sub(_keep_leaf, out)
+    out = _UNIX_HOME_RE.sub(_keep_leaf, out)
+    return out
+
+
 def validate_inputs(
     files: Sequence[str | Path],
     *,
@@ -268,11 +305,7 @@ def validate_inputs(
     allow_sensitive: bool = False,
     allow_oversize: bool = False,
 ) -> tuple[list[tuple[Path, str]], list[tuple[Path, str]], dict[str, Any]]:
-    """Validate and classify input files BEFORE writing anything to disk.
-
-    Returns ``(text_items, binary_items, stats)`` where each item is ``(path, safe_label)``.
-    Raises ``ValidationError`` on missing paths, sensitive files, or limit violations.
-    """
+    """Validate and classify input files BEFORE writing anything to disk."""
     collected: list[tuple[Path, str]] = []
     for raw in files:
         p = Path(raw)
@@ -308,7 +341,6 @@ def validate_inputs(
         else:
             binary_items.append((p, label))
 
-    # Output count = brief.md (1) + optional context.txt (1 if text_items) + binary attachments
     bundle_file_count = 1 + (1 if text_items else 0) + len(binary_items)
     if bundle_file_count > max_files:
         oversize_reasons.append(f"打包后文件数 {bundle_file_count} 超过上限 {max_files}")
@@ -328,12 +360,45 @@ def validate_inputs(
 
 
 def bundle_text_files(text_items: Sequence[tuple[Path, str]]) -> str:
-    """Merge multiple text files into one clean context blob with NO local absolute paths."""
+    """Merge multiple text files into one clean context blob with local absolute paths redacted."""
     parts: list[str] = []
     for path, safe_label in text_items:
         content = path.read_text(encoding="utf-8", errors="replace")
-        parts.append(f"===== FILE: {safe_label} =====\n{content.rstrip()}\n")
+        cleaned = redact_local_paths(content).rstrip()
+        parts.append(f"===== FILE: {safe_label} =====\n{cleaned}\n")
     return "\n".join(parts).strip() + ("\n" if parts else "")
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Check whether a local process ID is still running."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            # Error 5 (ACCESS_DENIED) means process exists but owned by another user/elevated.
+            return ctypes.get_last_error() == 5 or kernel32.GetLastError() == 5
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 @contextmanager
@@ -345,8 +410,13 @@ def file_lock(
     stale_after: float = 120.0,
     now_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
+    pid_alive_fn: Callable[[int], bool] = _pid_is_alive,
 ) -> Iterator[Path]:
-    """Cross-process exclusive lock file with stale lock reclamation."""
+    """Cross-process exclusive lock file.
+
+    Never steals a lock held by a live local PID (even if a simulated clock advances);
+    only reclaims expired locks whose owning PID is no longer alive.
+    """
     lock_dir = Path(state_dir) / "locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / f"{sanitize_slug(name)}.lock"
@@ -361,13 +431,16 @@ def file_lock(
             break
         except FileExistsError:
             try:
+                owner_pid = -1
                 lock_age = None
                 raw_txt = lock_path.read_text(encoding="ascii", errors="ignore").strip().split()
+                if len(raw_txt) >= 1:
+                    owner_pid = int(raw_txt[0])
                 if len(raw_txt) >= 2:
                     lock_age = now_fn() - float(raw_txt[1])
                 if lock_age is None:
                     lock_age = now_fn() - lock_path.stat().st_mtime
-                if lock_age > stale_after:
+                if lock_age > stale_after and not pid_alive_fn(owner_pid):
                     lock_path.unlink(missing_ok=True)
                     continue
             except (OSError, ValueError):
@@ -414,7 +487,7 @@ def append_jsonl(path: Path, record: dict[str, Any], state_dir: Path) -> None:
 
 
 class LocalMirrorStorage:
-    """Storage provider backed by any locally mounted cloud-sync folder (Drive/OneDrive/etc.)."""
+    """Storage provider backed by any locally mounted cloud-sync folder."""
 
     def __init__(self, mirror_root: str | Path, namespace: str = "AI-Handoff") -> None:
         self._mirror_root = Path(mirror_root).expanduser().resolve()
@@ -448,7 +521,8 @@ class LocalMirrorStorage:
 
 
 class WaitHintVerifier:
-    """Default honest sync step: waits ``min(120, max(25, n*5))`` and marks ``verified_remote=False``."""
+    """Honest local-mirror staging check: verifies file bytes & sha256 against manifest,
+    waits ``min(120, max(25, n*5))``, and explicitly marks ``verified_remote=False``."""
 
     def __init__(self, *, sleep_fn: Callable[[float], None] = time.sleep) -> None:
         self._sleep = sleep_fn
@@ -461,14 +535,33 @@ class WaitHintVerifier:
     ) -> dict[str, Any]:
         files = manifest.get("files") or []
         for entry in files:
-            fp = bundle_dir / entry["rel_path"]
+            rel = str(entry.get("rel_path") or "")
+            fp = bundle_dir / rel
             if not fp.is_file():
                 return {
                     "ok": False,
                     "mode": "wait_hint",
                     "verified_remote": False,
                     "wait_sec": 0,
-                    "reason": f"missing_staged_file:{entry['rel_path']}",
+                    "reason": f"missing_staged_file:{rel}",
+                }
+            expected_bytes = entry.get("bytes")
+            if expected_bytes is not None and fp.stat().st_size != int(expected_bytes):
+                return {
+                    "ok": False,
+                    "mode": "wait_hint",
+                    "verified_remote": False,
+                    "wait_sec": 0,
+                    "reason": f"size_mismatch:{rel}",
+                }
+            expected_sha = str(entry.get("sha256") or "")
+            if expected_sha and sha256_file(fp) != expected_sha:
+                return {
+                    "ok": False,
+                    "mode": "wait_hint",
+                    "verified_remote": False,
+                    "wait_sec": 0,
+                    "reason": f"sha256_mismatch:{rel}",
                 }
         wait_sec = compute_sync_wait(len(files), override=wait_override)
         if wait_sec > 0:
@@ -478,7 +571,7 @@ class WaitHintVerifier:
             "mode": "wait_hint",
             "verified_remote": False,
             "wait_sec": wait_sec,
-            "reason": "local_manifest_ready_wait_hint_elapsed",
+            "reason": "local_manifest_digest_verified_wait_hint_elapsed",
         }
 
 
@@ -493,6 +586,8 @@ class BridgeConfig:
     handoff_namespace: str = "AI-Handoff"
     tag_handoff: str = "[BRIDGE-HANDOFF]"
     tag_test: str = "[BRIDGE-TEST]"
+    msgid_domain: str = smtp_bell.DEFAULT_MSGID_DOMAIN
+    secrets_file: Path | None = None
     min_gap_sec: float = DEFAULT_MIN_GAP_SEC
     budget_5h: int = DEFAULT_BUDGET_5H
     budget_daily: int = DEFAULT_BUDGET_DAILY
@@ -506,10 +601,18 @@ class BridgeConfig:
     def from_file(cls, path: Path) -> "BridgeConfig":
         raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         base = Path(path).resolve().parent
+
         def _p(key: str, default: str) -> Path:
             val = raw.get(key) or default
             p = Path(val).expanduser()
             return p if p.is_absolute() else (base / p).resolve()
+
+        sf_raw = raw.get("secrets_file")
+        sf = None
+        if sf_raw:
+            sf_p = Path(str(sf_raw)).expanduser()
+            sf = sf_p if sf_p.is_absolute() else (base / sf_p).resolve()
+
         return cls(
             state_dir=_p("state_dir", "./_state/remote_bridge"),
             storage_root=_p("storage_root", "./cloud_mirror"),
@@ -518,6 +621,8 @@ class BridgeConfig:
             handoff_namespace=str(raw.get("handoff_namespace") or "AI-Handoff"),
             tag_handoff=str(raw.get("tag_handoff") or "[BRIDGE-HANDOFF]"),
             tag_test=str(raw.get("tag_test") or "[BRIDGE-TEST]"),
+            msgid_domain=str(raw.get("msgid_domain") or smtp_bell.DEFAULT_MSGID_DOMAIN),
+            secrets_file=sf,
             min_gap_sec=float(raw.get("min_gap_sec", DEFAULT_MIN_GAP_SEC)),
             budget_5h=int(raw.get("budget_5h", DEFAULT_BUDGET_5H)),
             budget_daily=int(raw.get("budget_daily", DEFAULT_BUDGET_DAILY)),
@@ -556,7 +661,7 @@ class RemoteBridge:
         self.dedupe_log = self.state_dir / "dedupe.jsonl"
         self.collect_log = self.state_dir / "collections.jsonl"
 
-    # ── Quota & Dedup ────────────────────────────────────────────────────
+    # ── Quota, Dedup & Unresolved WAL Intents ────────────────────────────
 
     def quota_usage(self, now_ts: float | None = None) -> dict[str, int]:
         """Count non-exempt outbound bells in 5h sliding window and current local day."""
@@ -597,14 +702,41 @@ class RemoteBridge:
             )
         return usage
 
-    def _find_recent_dedupe(self, content_sha256: str) -> dict[str, Any] | None:
+    def _find_recent_dedupe(self, input_sha256: str) -> dict[str, Any] | None:
         cutoff = self._now() - self.cfg.dedupe_hours * 3600.0
         for row in reversed(read_jsonl(self.dedupe_log)):
-            if row.get("content_sha256") != content_sha256:
+            key = row.get("input_sha256") or row.get("content_sha256")
+            if key != input_sha256:
                 continue
             if float(row.get("ts_unix") or 0) >= cutoff:
                 return row
         return None
+
+    def unresolved_intents(self, task_id: str | None = None) -> list[dict[str, Any]]:
+        """Return WAL send intents that have NOT reached a terminal resolved state."""
+        resolved_attempts: set[str] = set()
+        resolved_mids: set[str] = set()
+        for row in read_jsonl(self.send_log):
+            st = row.get("status")
+            if st in ("queued", "refused"):
+                if row.get("attempt_id"):
+                    resolved_attempts.add(str(row["attempt_id"]))
+                if row.get("message_id"):
+                    resolved_mids.add(smtp_bell.normalize_message_id(str(row["message_id"])))
+        for row in read_jsonl(self.handoffs_log):
+            if row.get("imap_verified") is True and row.get("message_id"):
+                resolved_mids.add(smtp_bell.normalize_message_id(str(row["message_id"])))
+
+        pending: list[dict[str, Any]] = []
+        for intent in read_jsonl(self.intents_log):
+            if task_id and intent.get("task_id") != task_id:
+                continue
+            att = str(intent.get("attempt_id") or "")
+            mid_norm = smtp_bell.normalize_message_id(str(intent.get("message_id") or ""))
+            if att in resolved_attempts or (mid_norm and mid_norm in resolved_mids):
+                continue
+            pending.append(intent)
+        return pending
 
     def _wait_throttle_unlocked(self) -> float:
         if self.cfg.min_gap_sec <= 0:
@@ -730,7 +862,6 @@ class RemoteBridge:
             allow_oversize=allow_oversize,
         )
 
-        # Auto-route: video or oversize goes to manual inbox; standard docs go to drive.
         chosen_channel = channel
         if channel == "auto":
             if stats["has_video"] or stats["oversize_warnings"]:
@@ -738,21 +869,16 @@ class RemoteBridge:
             else:
                 chosen_channel = "drive"
 
+        # Fail fast BEFORE staging anything if drive bell is requested without a BellProvider.
+        if chosen_channel == "drive" and not no_send and self.bell is None:
+            raise BridgeError("未配置 BellProvider，无法发送门铃（请配置 SMTP 凭据或传 no_send=True/--no-send）")
+
         now = self._now()
         tid = sanitize_slug(task_id) if task_id else make_task_id(task_name or objective[:20], task_type, now_ts=now)
-
-        # Prevent cross-channel split-brain when an existing task has unknown/in-flight bell.
-        existing = self.latest_tasks().get(tid)
-        if existing and existing.get("state") == "send_unknown":
-            raise BridgeError(
-                f"任务 {tid} 上一次门铃处于 unknown 状态（message_id={existing.get('message_id')}），"
-                "禁止自动重发或改走手动通道，请先执行 verify 查证。"
-            )
 
         origin_tag = origin_envelope.origin_line(owner)
         context_text = bundle_text_files(text_items) if text_items else ""
 
-        # Compute deterministic content fingerprint BEFORE allocating revision / writing disk.
         fp_hasher = hashlib.sha256()
         fp_hasher.update(objective.encode("utf-8"))
         fp_hasher.update(b"\0")
@@ -763,238 +889,287 @@ class RemoteBridge:
             fp_hasher.update(b"\0")
             fp_hasher.update(label.encode("utf-8"))
             fp_hasher.update(sha256_file(bp).encode("ascii"))
-        content_digest = fp_hasher.hexdigest()
+        input_digest = fp_hasher.hexdigest()
 
-        task_root = (
-            self.storage.task_active_root(tid)
-            if chosen_channel == "drive"
-            else (Path(self.cfg.manual_inbox_root) / tid)
-        )
-        max_rev, latest_dir = self._latest_revision_dir(task_root)
-        if latest_dir is not None:
-            old_manifest_path = latest_dir / "manifest.json"
-            if old_manifest_path.is_file():
-                old_manifest = json.loads(old_manifest_path.read_text(encoding="utf-8"))
-                if old_manifest.get("content_sha256") == content_digest and not force:
-                    return {
-                        "ok": True,
-                        "idempotent_skip": True,
-                        "task_id": tid,
-                        "rev": old_manifest.get("rev", f"r{max_rev}"),
-                        "trace_id": old_manifest.get("trace_id"),
-                        "channel": chosen_channel,
-                        "state": existing.get("state") if existing else old_manifest.get("state"),
-                        "reason": "same_task_same_digest_skipped",
-                    }
-            if not new_revision:
-                raise RevisionConflictError(
-                    f"任务 {tid} 已存在修订 r{max_rev} 且内容不同，禁止覆盖已发布版本；"
-                    "如需发新修订请显式传 new_revision=True/--rev。"
+        # Lock per task_id so concurrent writers cannot fork channels or race on rN creation.
+        with file_lock(f"task-{tid}", self.state_dir, timeout=15.0, now_fn=self._now, sleep_fn=self._sleep):
+            existing = self.latest_tasks().get(tid)
+
+            # Block if ANY unresolved WAL intent or send_unknown exists for this task_id.
+            pending_intents = self.unresolved_intents(tid)
+            if (existing and existing.get("state") == "send_unknown") or pending_intents:
+                mid = (existing or {}).get("message_id") or (pending_intents[-1].get("message_id") if pending_intents else "")
+                raise BridgeError(
+                    f"任务 {tid} 存在未决或 unknown 发送意图（message_id={mid}），"
+                    "禁止重发或跨通道分叉，请先执行 verify 查证。"
                 )
-            rev = f"r{max_rev + 1}"
-        else:
-            rev = "r1"
 
-        # Pre-flight quota and 24h global content dedup BEFORE staging files to disk.
-        if chosen_channel == "drive" and not no_send:
-            self.check_quota(kind=task_type, force=force)
-            if not force:
-                dup = self._find_recent_dedupe(content_digest)
-                if dup is not None:
-                    raise DuplicateHandoffError(
-                        f"24 小时内已发过完全相同内容（trace_id={dup.get('trace_id')}）；"
-                        "如需强制重发请显式传 force=True/--force。"
-                    )
+            # Prevent cross-channel fork: existing task on drive cannot be created on manual (and vice versa).
+            drive_root = self.storage.task_active_root(tid)
+            manual_root = Path(self.cfg.manual_inbox_root) / tid
+            existing_ch = (existing or {}).get("channel")
+            if existing_ch and existing_ch != chosen_channel:
+                raise BridgeError(
+                    f"任务 {tid} 已登记在通道 {existing_ch}，禁止分叉到通道 {chosen_channel}。"
+                )
+            if chosen_channel == "manual" and drive_root.exists():
+                raise BridgeError(f"任务 {tid} 已在云盘 active 目录存在，禁止分叉到手工通道。")
+            if chosen_channel == "drive" and manual_root.exists():
+                raise BridgeError(f"任务 {tid} 已在手工 inbox 目录存在，禁止分叉到云盘通道。")
 
-        trace_id = make_trace_id(task_type, now_ts=now)
-        bundle_dir = task_root / rev
-        if bundle_dir.exists():
-            raise RevisionConflictError(f"目标修订目录已存在，拒绝覆盖：{bundle_dir}")
-        bundle_dir.mkdir(parents=True, exist_ok=False)
+            task_root = drive_root if chosen_channel == "drive" else manual_root
+            max_rev, latest_dir = self._latest_revision_dir(task_root)
+            resume_manifest: dict[str, Any] | None = None
+            resume_dir: Path | None = None
 
-        # Write payload files FIRST, manifest.json LAST!
-        manifest_files: list[dict[str, Any]] = []
-        rel_attachment_list: list[str] = []
+            if latest_dir is not None:
+                old_manifest_path = latest_dir / "manifest.json"
+                if old_manifest_path.is_file():
+                    old_manifest = json.loads(old_manifest_path.read_text(encoding="utf-8"))
+                    old_input_sha = old_manifest.get("input_sha256") or old_manifest.get("content_sha256")
+                    if old_input_sha == input_digest and not force:
+                        cur_state = (existing or {}).get("state") or old_manifest.get("state")
+                        # If previously staged with --no-send, and now caller wants to send on drive -> resume!
+                        if chosen_channel == "drive" and not no_send and cur_state in {"staged", "ready_to_bell"}:
+                            resume_manifest = old_manifest
+                            resume_dir = latest_dir
+                        else:
+                            return {
+                                "ok": True,
+                                "idempotent_skip": True,
+                                "task_id": tid,
+                                "rev": old_manifest.get("rev", f"r{max_rev}"),
+                                "trace_id": old_manifest.get("trace_id"),
+                                "channel": chosen_channel,
+                                "state": cur_state,
+                                "reason": "same_task_same_digest_skipped",
+                            }
+                if resume_manifest is None:
+                    if not new_revision:
+                        raise RevisionConflictError(
+                            f"任务 {tid} 已存在修订 r{max_rev} 且内容不同，禁止覆盖已发布版本；"
+                            "如需发新修订请显式传 new_revision=True/--rev。"
+                        )
+                    rev = f"r{max_rev + 1}"
+                else:
+                    rev = str(resume_manifest.get("rev") or f"r{max_rev}")
+            else:
+                rev = "r1"
 
-        if context_text:
-            ctx_path = bundle_dir / "context.txt"
-            atomic_write_text(ctx_path, context_text)
-            manifest_files.append({
-                "rel_path": "context.txt",
-                "bytes": ctx_path.stat().st_size,
-                "sha256": sha256_file(ctx_path),
-            })
-            rel_attachment_list.append("context.txt")
+            # Pre-flight quota and 24h global content dedup BEFORE staging files to disk.
+            if chosen_channel == "drive" and not no_send:
+                self.check_quota(kind=task_type, force=force)
+                if not force:
+                    dup = self._find_recent_dedupe(input_digest)
+                    if dup is not None:
+                        raise DuplicateHandoffError(
+                            f"24 小时内已发过完全相同内容（trace_id={dup.get('trace_id')}）；"
+                            "如需强制重发请显式传 force=True/--force。"
+                        )
 
-        if binary_items:
-            att_dir = bundle_dir / "attachments"
-            att_dir.mkdir(parents=True, exist_ok=True)
-            used_names: set[str] = set()
-            for src_path, safe_label in binary_items:
-                dst_name = Path(safe_label).name
-                stem, suffix = Path(dst_name).stem, Path(dst_name).suffix
-                idx = 1
-                while dst_name in used_names:
-                    dst_name = f"{stem}_{idx}{suffix}"
-                    idx += 1
-                used_names.add(dst_name)
-                dst_path = att_dir / dst_name
-                shutil.copy2(src_path, dst_path)
-                rel = f"attachments/{dst_name}"
-                manifest_files.append({
-                    "rel_path": rel,
-                    "bytes": dst_path.stat().st_size,
-                    "sha256": sha256_file(dst_path),
+            if resume_manifest is not None and resume_dir is not None:
+                manifest = resume_manifest
+                bundle_dir = resume_dir
+                trace_id = str(manifest["trace_id"])
+                drive_rel = str(manifest.get("drive_path") or "")
+            else:
+                trace_id = make_trace_id(task_type, now_ts=now)
+                bundle_dir = task_root / rev
+                if bundle_dir.exists():
+                    raise RevisionConflictError(f"目标修订目录已存在，拒绝覆盖：{bundle_dir}")
+
+                # Stage into sibling temp dir and atomically publish via os.replace / rename (no partial rN).
+                task_root.mkdir(parents=True, exist_ok=True)
+                staging_dir = Path(tempfile.mkdtemp(prefix=f".{rev}.staging.", dir=str(task_root)))
+                try:
+                    manifest_files: list[dict[str, Any]] = []
+                    rel_attachment_list: list[str] = []
+
+                    if context_text:
+                        ctx_path = staging_dir / "context.txt"
+                        atomic_write_text(ctx_path, context_text)
+                        manifest_files.append({
+                            "rel_path": "context.txt",
+                            "bytes": ctx_path.stat().st_size,
+                            "sha256": sha256_file(ctx_path),
+                        })
+                        rel_attachment_list.append("context.txt")
+
+                    if binary_items:
+                        att_dir = staging_dir / "attachments"
+                        att_dir.mkdir(parents=True, exist_ok=True)
+                        used_names: set[str] = set()
+                        for src_path, safe_label in binary_items:
+                            dst_name = Path(safe_label).name
+                            stem, suffix = Path(dst_name).stem, Path(dst_name).suffix
+                            idx = 1
+                            while dst_name in used_names:
+                                dst_name = f"{stem}_{idx}{suffix}"
+                                idx += 1
+                            used_names.add(dst_name)
+                            dst_path = att_dir / dst_name
+                            shutil.copy2(src_path, dst_path)
+                            rel = f"attachments/{dst_name}"
+                            manifest_files.append({
+                                "rel_path": rel,
+                                "bytes": dst_path.stat().st_size,
+                                "sha256": sha256_file(dst_path),
+                            })
+                            rel_attachment_list.append(rel)
+
+                    brief_lines = [
+                        origin_tag,
+                        "",
+                        f"# 跨端交接单 · {tid} ({rev})",
+                        "",
+                        f"- `trace_id`: `{trace_id}`",
+                        f"- `task_id`: `{tid}`",
+                        f"- `rev`: `{rev}`",
+                        f"- `task_type`: `{task_type}`",
+                        f"- `owner`: `{owner}`",
+                        f"- `project`: `{project}`",
+                        f"- `channel`: `{chosen_channel}`",
+                        f"- `created_at`: `{local_now_text(now)}`",
+                        "",
+                        "## 目标（Objective）",
+                        "",
+                        objective,
+                        "",
+                    ]
+                    if prompt_text.strip():
+                        brief_lines.extend(["## 详细说明", "", redact_local_paths(prompt_text.strip()), ""])
+                    if rel_attachment_list:
+                        brief_lines.append("## 同目录配套文件")
+                        brief_lines.append("")
+                        for r in rel_attachment_list:
+                            brief_lines.append(f"- `{r}`")
+                        brief_lines.append("")
+                    brief_lines.extend([
+                        "## 回复要求",
+                        "",
+                        f"- {expected_deliverable}",
+                        f"- 回复第一行请原样复述：`trace_id: {trace_id}`",
+                        "",
+                    ])
+                    brief_path = staging_dir / "brief.md"
+                    atomic_write_text(brief_path, "\n".join(brief_lines))
+                    manifest_files.insert(0, {
+                        "rel_path": "brief.md",
+                        "bytes": brief_path.stat().st_size,
+                        "sha256": sha256_file(brief_path),
+                    })
+
+                    bundle_content_sha = compute_bundle_content_sha256(staging_dir, manifest_files)
+                    drive_rel = self.storage.rel_path(bundle_dir / "brief.md") if chosen_channel == "drive" else ""
+                    manifest = {
+                        "schema_version": SCHEMA_VERSION,
+                        "task_id": tid,
+                        "rev": rev,
+                        "trace_id": trace_id,
+                        "task_type": task_type,
+                        "channel": chosen_channel,
+                        "owner": owner,
+                        "project": project,
+                        "objective": objective,
+                        "origin": origin_tag,
+                        "created_at": local_now_text(now),
+                        "created_unix": now,
+                        "entry_file": "brief.md",
+                        "drive_path": drive_rel,
+                        "input_sha256": input_digest,
+                        "content_sha256": bundle_content_sha,
+                        "files": manifest_files,
+                        "expected_deliverable": expected_deliverable,
+                        "state": "staged",
+                        "sync_check": {"mode": "manual" if chosen_channel == "manual" else "none", "verified_remote": False, "wait_sec": 0},
+                    }
+                    # Commit marker: manifest.json written LAST atomically inside staging dir, then publish dir.
+                    atomic_write_json(staging_dir / "manifest.json", manifest)
+                    if bundle_dir.exists():
+                        raise RevisionConflictError(f"目标修订目录已存在，拒绝覆盖：{bundle_dir}")
+                    os.rename(staging_dir, bundle_dir)
+                except Exception:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    raise
+
+                self._record_transition({
+                    "task_id": tid,
+                    "rev": rev,
+                    "trace_id": trace_id,
+                    "task_type": task_type,
+                    "channel": chosen_channel,
+                    "owner": owner,
+                    "project": project,
+                    "objective": objective,
+                    "drive_path": drive_rel,
+                    "bundle_dir": str(bundle_dir),
+                    "input_sha256": input_digest,
+                    "content_sha256": manifest["content_sha256"],
+                    "state": "staged",
+                    "created_at": manifest["created_at"],
+                    "created_unix": now,
                 })
-                rel_attachment_list.append(rel)
 
-        brief_lines = [
-            origin_tag,
-            "",
-            f"# 跨端交接单 · {tid} ({rev})",
-            "",
-            f"- `trace_id`: `{trace_id}`",
-            f"- `task_id`: `{tid}`",
-            f"- `rev`: `{rev}`",
-            f"- `task_type`: `{task_type}`",
-            f"- `owner`: `{owner}`",
-            f"- `project`: `{project}`",
-            f"- `channel`: `{chosen_channel}`",
-            f"- `created_at`: `{local_now_text(now)}`",
-            "",
-            "## 目标（Objective）",
-            "",
-            objective,
-            "",
-        ]
-        if prompt_text.strip():
-            brief_lines.extend(["## 详细说明", "", prompt_text.strip(), ""])
-        if rel_attachment_list:
-            brief_lines.append("## 同目录配套文件")
-            brief_lines.append("")
-            for r in rel_attachment_list:
-                brief_lines.append(f"- `{r}`")
-            brief_lines.append("")
-        brief_lines.extend([
-            "## 回复要求",
-            "",
-            f"- {expected_deliverable}",
-            f"- 回复第一行请原样复述：`trace_id: {trace_id}`",
-            "",
-        ])
-        brief_path = bundle_dir / "brief.md"
-        atomic_write_text(brief_path, "\n".join(brief_lines))
-        manifest_files.insert(0, {
-            "rel_path": "brief.md",
-            "bytes": brief_path.stat().st_size,
-            "sha256": sha256_file(brief_path),
-        })
+            if chosen_channel == "manual" or no_send:
+                return {
+                    "ok": True,
+                    "task_id": tid,
+                    "rev": rev,
+                    "trace_id": trace_id,
+                    "channel": chosen_channel,
+                    "bundle_dir": str(bundle_dir),
+                    "drive_path": drive_rel,
+                    "state": "staged",
+                    "receipt": {"status": None, "resultKnown": False},
+                }
 
-        drive_rel = self.storage.rel_path(brief_path) if chosen_channel == "drive" else ""
-        manifest: dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION,
-            "task_id": tid,
-            "rev": rev,
-            "trace_id": trace_id,
-            "task_type": task_type,
-            "channel": chosen_channel,
-            "owner": owner,
-            "project": project,
-            "objective": objective,
-            "origin": origin_tag,
-            "created_at": local_now_text(now),
-            "created_unix": now,
-            "entry_file": "brief.md",
-            "drive_path": drive_rel,
-            "content_sha256": content_digest,
-            "files": manifest_files,
-            "expected_deliverable": expected_deliverable,
-            "state": "staged",
-            "sync_check": {"mode": "none", "verified_remote": False, "wait_sec": 0},
-        }
-        # Commit marker: manifest.json is written LAST atomically.
-        atomic_write_json(bundle_dir / "manifest.json", manifest)
-
-        self._record_transition({
-            "task_id": tid,
-            "rev": rev,
-            "trace_id": trace_id,
-            "task_type": task_type,
-            "channel": chosen_channel,
-            "owner": owner,
-            "project": project,
-            "objective": objective,
-            "drive_path": drive_rel,
-            "bundle_dir": str(bundle_dir),
-            "content_sha256": content_digest,
-            "state": "staged",
-            "created_at": manifest["created_at"],
-            "created_unix": now,
-        })
-
-        if chosen_channel == "manual" or no_send:
-            return {
-                "ok": True,
-                "task_id": tid,
-                "rev": rev,
-                "trace_id": trace_id,
-                "channel": chosen_channel,
-                "bundle_dir": str(bundle_dir),
-                "drive_path": drive_rel,
-                "state": "staged",
-                "receipt": {"status": None, "resultKnown": False},
+            sync_info = self.verifier.verify(bundle_dir, manifest, wait_override=wait_override)
+            manifest["sync_check"] = {
+                "mode": sync_info.get("mode", "wait_hint"),
+                "verified_remote": bool(sync_info.get("verified_remote")),
+                "wait_sec": int(sync_info.get("wait_sec") or 0),
             }
+            if not sync_info.get("ok"):
+                manifest["state"] = "sync_failed"
+                atomic_write_json(bundle_dir / "manifest.json", manifest)
+                self._record_transition({
+                    "task_id": tid,
+                    "rev": rev,
+                    "trace_id": trace_id,
+                    "channel": chosen_channel,
+                    "state": "sync_failed",
+                    "reason": sync_info.get("reason", "sync_check_failed"),
+                })
+                rec = receipt_tri.report("remote_bridge", tid, error=str(sync_info.get("reason") or "sync_failed"))
+                return {
+                    "ok": False,
+                    "task_id": tid,
+                    "rev": rev,
+                    "trace_id": trace_id,
+                    "bundle_dir": str(bundle_dir),
+                    "state": "sync_failed",
+                    "reason": sync_info.get("reason"),
+                    "receipt": rec,
+                }
 
-        # Sync verification step (wait_hint or pluggable remote verifier).
-        sync_info = self.verifier.verify(bundle_dir, manifest, wait_override=wait_override)
-        manifest["sync_check"] = {
-            "mode": sync_info.get("mode", "wait_hint"),
-            "verified_remote": bool(sync_info.get("verified_remote")),
-            "wait_sec": int(sync_info.get("wait_sec") or 0),
-        }
-        if not sync_info.get("ok"):
-            manifest["state"] = "sync_failed"
+            manifest["state"] = "ready_to_bell"
             atomic_write_json(bundle_dir / "manifest.json", manifest)
             self._record_transition({
                 "task_id": tid,
                 "rev": rev,
                 "trace_id": trace_id,
                 "channel": chosen_channel,
-                "state": "sync_failed",
-                "reason": sync_info.get("reason", "sync_check_failed"),
-            })
-            rec = receipt_tri.report("remote_bridge", tid, error=str(sync_info.get("reason") or "sync_failed"))
-            return {
-                "ok": False,
-                "task_id": tid,
-                "rev": rev,
-                "trace_id": trace_id,
-                "state": "sync_failed",
-                "reason": sync_info.get("reason"),
-                "receipt": rec,
-            }
+                "state": "ready_to_bell",
+                "sync_check": manifest["sync_check"],
+            }, update_index=False)
 
-        manifest["state"] = "ready_to_bell"
-        atomic_write_json(bundle_dir / "manifest.json", manifest)
-        self._record_transition({
-            "task_id": tid,
-            "rev": rev,
-            "trace_id": trace_id,
-            "channel": chosen_channel,
-            "state": "ready_to_bell",
-            "sync_check": manifest["sync_check"],
-        }, update_index=False)
-
-        if self.bell is None:
-            raise BridgeError("未配置 BellProvider，无法发送门铃（测试/只写盘请传 no_send=True）")
-
-        return self._send_bell_transaction(
-            manifest=manifest,
-            bundle_dir=bundle_dir,
-            kind=task_type,
-            tag=tag or self.cfg.tag_handoff,
-            force=force,
-        )
+            return self._send_bell_transaction(
+                manifest=manifest,
+                bundle_dir=bundle_dir,
+                kind=task_type,
+                tag=tag or self.cfg.tag_handoff,
+                force=force,
+            )
 
     def _send_bell_transaction(
         self,
@@ -1010,8 +1185,11 @@ class RemoteBridge:
         trace_id = manifest["trace_id"]
         drive_rel = manifest["drive_path"]
         owner = manifest["owner"]
+        input_sha = manifest.get("input_sha256") or manifest["content_sha256"]
         msg_id = origin_envelope.new_id("m")
         attempt_id = make_attempt_id(self._now())
+        # Pre-generate deterministic Message-ID BEFORE writing WAL intent so crash recovery knows the exact ID!
+        planned_message_id = smtp_bell.generate_message_id(domain=self.cfg.msgid_domain)
         subject = f"{tag} {tid} ({rev})".strip()
         bell_body = (
             f"{origin_envelope.origin_line(owner)}\n"
@@ -1027,10 +1205,11 @@ class RemoteBridge:
         )
 
         with file_lock("bell-tx", self.state_dir, timeout=30.0, now_fn=self._now, sleep_fn=self._sleep):
-            # Re-check quota and dedup INSIDE the cross-process lock.
+            if self.unresolved_intents(tid):
+                raise BridgeError(f"任务 {tid} 存在未决发送意图，已阻断重发。")
             self.check_quota(kind=kind, force=force)
             if not force:
-                dup = self._find_recent_dedupe(manifest["content_sha256"])
+                dup = self._find_recent_dedupe(input_sha)
                 if dup is not None:
                     raise DuplicateHandoffError(
                         f"24 小时内已发过相同内容（trace_id={dup.get('trace_id')}）"
@@ -1038,7 +1217,6 @@ class RemoteBridge:
 
             waited = self._wait_throttle_unlocked()
 
-            # Write-Ahead Intent BEFORE invoking network bell.
             intent_ts = self._now()
             append_jsonl(
                 self.intents_log,
@@ -1050,6 +1228,7 @@ class RemoteBridge:
                     "trace_id": trace_id,
                     "msg_id": msg_id,
                     "attempt_id": attempt_id,
+                    "message_id": planned_message_id,
                     "subject": subject,
                     "kind": kind,
                     "status": "pending",
@@ -1057,9 +1236,9 @@ class RemoteBridge:
                 self.state_dir,
             )
 
-            res = self.bell.send(subject=subject, body=bell_body)
+            res = self.bell.send(subject=subject, body=bell_body, message_id=planned_message_id)
             res_status = str(getattr(res, "status", "unknown"))
-            res_mid = str(getattr(res, "message_id", "") or "")
+            res_mid = str(getattr(res, "message_id", "") or planned_message_id)
             res_reason = str(getattr(res, "reason", "") or "")
             res_ok = bool(getattr(res, "ok", False))
             done_ts = self._now()
@@ -1091,6 +1270,7 @@ class RemoteBridge:
                     {
                         "ts": local_now_text(done_ts),
                         "ts_unix": done_ts,
+                        "input_sha256": input_sha,
                         "content_sha256": manifest["content_sha256"],
                         "task_id": tid,
                         "trace_id": trace_id,
@@ -1154,15 +1334,43 @@ class RemoteBridge:
 
     # ── Verify / Ack / Collect / Archive ─────────────────────────────────
 
+    def _task_known_message_ids(self, task_id: str) -> set[str]:
+        known: set[str] = set()
+        row = self.latest_tasks().get(task_id)
+        if row and row.get("message_id"):
+            known.add(smtp_bell.normalize_message_id(str(row["message_id"])))
+        for intent in read_jsonl(self.intents_log):
+            if intent.get("task_id") == task_id and intent.get("message_id"):
+                known.add(smtp_bell.normalize_message_id(str(intent["message_id"])))
+        for srow in read_jsonl(self.send_log):
+            if srow.get("task_id") == task_id and srow.get("message_id"):
+                known.add(smtp_bell.normalize_message_id(str(srow["message_id"])))
+        return {m for m in known if m}
+
     def verify(self, *, message_id: str, task_id: str = "") -> dict[str, Any]:
-        """Verify an exact Message-ID in IMAP to resolve an ``unknown`` send."""
+        """Verify an exact Message-ID in IMAP to resolve an ``unknown``/pending send.
+
+        When ``task_id`` is provided, ``message_id`` MUST belong to that task's recorded
+        intent or attempt; an unrelated inbox Message-ID is strictly rejected.
+        """
         if self.bell is None:
             raise BridgeError("未配置 BellProvider，无法执行回查")
+        norm_mid = smtp_bell.normalize_message_id(message_id)
+        if not norm_mid:
+            raise ValidationError("message_id 不能为空")
+
+        if task_id:
+            known = self._task_known_message_ids(task_id)
+            if not known or norm_mid not in known:
+                raise ValidationError(
+                    f"message_id={message_id} 不属于任务 {task_id} 的已登记发信意图，拒绝误关联。"
+                )
+
         res = self.bell.verify_message_id(message_id)
         if res.get("ok") and res.get("found") and task_id:
             tasks = self.latest_tasks()
             row = tasks.get(task_id)
-            if row and row.get("state") == "send_unknown":
+            if row and (row.get("state") == "send_unknown" or self.unresolved_intents(task_id)):
                 self._record_transition({
                     "task_id": task_id,
                     "rev": row.get("rev", "r1"),
@@ -1221,13 +1429,17 @@ class RemoteBridge:
         by: str = "planner_bot",
         evidence: str = "",
     ) -> dict[str, Any]:
-        """Collect remote agent output from outbox, move into project, and archive active bundle."""
+        """Collect remote agent output for ``task_id`` without overwriting existing deliverables.
+
+        When ``source_file`` is omitted, ONLY scans task-scoped subdirectories
+        (``<storage>/outbox/<task_id>/`` and ``<manual_outbox>/<task_id>/``) so unrelated
+        tasks' files are never swept accidentally.
+        """
         tasks = self.latest_tasks()
         row = tasks.get(task_id)
         if row is None:
             raise BridgeError(f"找不到 task_id={task_id} 的交接记录")
 
-        # Locate source deliverable (explicit file, cloud outbox/<task_id>/, or local manual outbox).
         candidates: list[Path] = []
         if source_file is not None:
             p = Path(source_file).resolve()
@@ -1235,13 +1447,15 @@ class RemoteBridge:
                 raise ValidationError(f"指定收货文件不存在：{source_file}")
             candidates.append(p)
         else:
-            for root in (self.storage.outbox_dir() / task_id, Path(self.cfg.manual_outbox_root)):
+            for root in (self.storage.outbox_dir() / task_id, Path(self.cfg.manual_outbox_root) / task_id):
                 if root.is_dir():
                     for child in sorted(root.iterdir()):
                         if child.is_file() and child.name.lower() != "readme.md":
                             candidates.append(child)
         if not candidates:
-            raise BridgeError(f"outbox 中未找到待收货文件（task_id={task_id}）")
+            raise BridgeError(
+                f"outbox 中未找到任务 {task_id} 专属目录下的待收货文件（或请显式传 --source-file）"
+            )
 
         dest_dir = Path(deliver_to).expanduser().resolve()
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1256,14 +1470,34 @@ class RemoteBridge:
             if (task_id, digest) in imported_keys:
                 skipped_dups.append(src.name)
                 continue
+
+            # Collision-safe destination path: never overwrite existing differing files!
             target = dest_dir / src.name
             if target.exists():
+                if target.is_file() and sha256_file(target) == digest:
+                    skipped_dups.append(src.name)
+                    continue
                 target = dest_dir / f"{src.stem}_{task_id}{src.suffix}"
+                suffix_n = 2
+                while target.exists():
+                    if target.is_file() and sha256_file(target) == digest:
+                        skipped_dups.append(src.name)
+                        target = None  # type: ignore[assignment]
+                        break
+                    target = dest_dir / f"{src.stem}_{task_id}_{suffix_n}{src.suffix}"
+                    suffix_n += 1
+                if target is None:
+                    continue
+
             shutil.copy2(src, target)
-            # Move original outbox file into outbox/archived/YYYY-MM/
             outbox_arch = src.parent / "archived" / month
             outbox_arch.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(outbox_arch / src.name))
+            arch_dst = outbox_arch / src.name
+            idx = 2
+            while arch_dst.exists():
+                arch_dst = outbox_arch / f"{src.stem}_{idx}{src.suffix}"
+                idx += 1
+            shutil.move(str(src), str(arch_dst))
             append_jsonl(
                 self.collect_log,
                 {
@@ -1273,13 +1507,13 @@ class RemoteBridge:
                     "trace_id": row.get("trace_id"),
                     "sha256": digest,
                     "delivered_to": str(target),
+                    "archived_source": str(arch_dst),
                     "collected_by": by,
                 },
                 self.state_dir,
             )
             moved_files.append(str(target))
 
-        # Archive active bundle atomically if present.
         archived_bundle = self._archive_task_dir(task_id, row.get("channel", "drive"), month)
         self._record_transition({
             "task_id": task_id,
@@ -1358,6 +1592,7 @@ class RemoteBridge:
         return {
             "task_total": len(tasks),
             "by_state": by_state,
+            "unresolved_intents": len(self.unresolved_intents()),
             "bell_total": len(bells),
             "quota": self.quota_usage(),
             "last_bell": bells[-1] if bells else None,
@@ -1379,13 +1614,31 @@ class RemoteBridge:
             "storage_root_exists": self.cfg.storage_root.exists(),
             "manual_inbox_exists": self.cfg.manual_inbox_root.exists(),
             "bell_configured": self.bell is not None,
+            "unresolved_intents": len(self.unresolved_intents()),
             "quota": self.quota_usage(),
         }
+
+
+def _build_default_bell(cfg: BridgeConfig, secrets_file: Path | None = None) -> smtp_bell.SmtpImapBell | None:
+    """Build an SmtpImapBell from env vars or optional external secrets file if configured."""
+    settings = smtp_bell.load_smtp_settings(secrets_file=secrets_file or cfg.secrets_file)
+    if not (settings.get("address") and settings.get("password") and settings.get("smtp_host")):
+        return None
+    return smtp_bell.SmtpImapBell(
+        address=settings["address"],
+        recipient=settings.get("recipient") or settings["address"],
+        password=settings["password"],
+        smtp_host=settings["smtp_host"],
+        imap_host=settings.get("imap_host") or "imap.gmail.com",
+        proxy=settings.get("proxy") or "",
+        msgid_domain=settings.get("msgid_domain") or cfg.msgid_domain,
+    )
 
 
 def _build_cli() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Generic asynchronous remote-AI bridge CLI.")
     p.add_argument("--config", type=Path, required=True, help="Path to remote-bridge JSON config")
+    p.add_argument("--secrets-file", type=Path, default=None, help="Optional external secrets .env file")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     h = sub.add_parser("handoff", help="Stage a Task Bundle and optionally ring the doorbell")
@@ -1403,6 +1656,10 @@ def _build_cli() -> argparse.ArgumentParser:
     h.add_argument("--force", action="store_true")
     h.add_argument("--allow-sensitive", action="store_true")
     h.add_argument("--allow-oversize", action="store_true")
+
+    v = sub.add_parser("verify", help="Verify exact Message-ID in IMAP to reconcile unknown sends")
+    v.add_argument("--message-id", required=True)
+    v.add_argument("--task-id", default="")
 
     a = sub.add_parser("ack", help="Mark a trace_id as acked/consumed with evidence")
     a.add_argument("--trace-id", required=True)
@@ -1425,10 +1682,11 @@ def _build_cli() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, bell: BellProvider | None = None) -> int:
     args = _build_cli().parse_args(argv)
     cfg = BridgeConfig.from_file(args.config)
-    bridge = RemoteBridge(cfg)
+    active_bell = bell if bell is not None else _build_default_bell(cfg, secrets_file=args.secrets_file)
+    bridge = RemoteBridge(cfg, bell=active_bell)
     if args.cmd == "handoff":
         out = bridge.handoff(
             objective=args.objective,
@@ -1446,6 +1704,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             allow_sensitive=args.allow_sensitive,
             allow_oversize=args.allow_oversize,
         )
+    elif args.cmd == "verify":
+        out = bridge.verify(message_id=args.message_id, task_id=args.task_id)
     elif args.cmd == "ack":
         out = bridge.ack(trace_id=args.trace_id, by=args.by, evidence=args.evidence)
     elif args.cmd == "collect":

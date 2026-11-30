@@ -4,22 +4,27 @@
 
 Design goals:
 - Zero third-party dependencies (pure Python 3.10+ stdlib, including minimal SOCKS5 TCP dial).
-- Zero hardcoded personal addresses, proxy ports, or local machine paths.
+- Zero hardcoded personal addresses, proxy ports, local hostnames, or machine paths.
+- RFC 5321 compliant SMTP DATA transmission using ``email.policy.SMTP`` (strict CRLF).
 - Pre-DATA vs post-DATA safety gate: fallback ports/proxies are ONLY attempted when a
   failure occurs BEFORE SMTP DATA submission. Once DATA is sent, any timeout or drop
   returns ``status="unknown"`` with the exact ``message_id`` and stops retrying so the
   doorbell never double-fires.
-- Exact RFC-5322 ``Message-ID`` IMAP verification (never matches an unrelated older email
-  that happens to share the same Subject).
+- Exact RFC-5322 ``Message-ID`` IMAP verification: ``SEARCH HEADER Message-ID`` followed
+  by ``FETCH BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]`` exact normalized comparison (never
+  relies on substring-only SEARCH or Subject matching).
 
 License: MIT.
 """
 from __future__ import annotations
 
 import base64
+import email
+import email.policy
 import email.utils
 import imaplib
 import os
+import secrets
 import smtplib
 import socket
 import ssl
@@ -30,6 +35,9 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Callable, Sequence
 from urllib.parse import urlparse
+
+
+DEFAULT_MSGID_DOMAIN = "bridge.invalid"
 
 
 class BellConfigError(ValueError):
@@ -59,6 +67,22 @@ def mask_address(address: str) -> str:
     local, domain = addr.split("@", 1)
     head = local[:2] if len(local) >= 2 else local[:1]
     return f"{head}***@{domain}"
+
+
+def normalize_message_id(mid: str) -> str:
+    """Normalize an RFC-5322 Message-ID by stripping whitespace and outer angle brackets."""
+    s = (mid or "").strip()
+    if s.startswith("<") and s.endswith(">") and len(s) >= 2:
+        s = s[1:-1].strip()
+    return s
+
+
+def generate_message_id(domain: str = DEFAULT_MSGID_DOMAIN) -> str:
+    """Generate a unique RFC-5322 Message-ID without leaking local machine hostname."""
+    dom = (domain or DEFAULT_MSGID_DOMAIN).strip().lstrip("@")
+    stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+    rand = secrets.token_hex(8)
+    return f"<rb-{stamp}-{rand}@{dom}>"
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -104,7 +128,6 @@ def open_socks5_socket(
     sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
     try:
         sock.settimeout(timeout)
-        # Greeting: VER=5, NMETHODS=1, METHOD=0 (no auth)
         sock.sendall(b"\x05\x01\x00")
         resp = _recv_exact(sock, 2)
         if resp != b"\x05\x00":
@@ -153,14 +176,17 @@ def build_bell_message(
     body: str,
     *,
     message_id: str | None = None,
+    msgid_domain: str = DEFAULT_MSGID_DOMAIN,
 ) -> tuple[EmailMessage, str]:
-    """Build a UTF-8 plain-text doorbell email with a deterministic Message-ID."""
-    msg = EmailMessage()
+    """Build a UTF-8 plain-text doorbell email with CRLF SMTP policy and safe Message-ID."""
+    msg = EmailMessage(policy=email.policy.SMTP)
     msg["From"] = sender
     msg["To"] = recipient
     msg["Subject"] = subject
     msg["Date"] = email.utils.formatdate(localtime=True)
-    mid = (message_id or "").strip() or email.utils.make_msgid()
+    mid = (message_id or "").strip() or generate_message_id(domain=msgid_domain)
+    if not (mid.startswith("<") and mid.endswith(">")):
+        mid = f"<{normalize_message_id(mid)}>"
     msg["Message-ID"] = mid
     msg.set_content(body, subtype="plain", charset="utf-8")
     return msg, mid
@@ -240,7 +266,21 @@ def load_smtp_settings(
         "smtp_host": pick("REMOTE_BRIDGE_SMTP_HOST", "SMTP_HOST", default="smtp.gmail.com"),
         "imap_host": pick("REMOTE_BRIDGE_IMAP_HOST", "IMAP_HOST", default="imap.gmail.com"),
         "proxy": pick("REMOTE_BRIDGE_PROXY", "SMTP_PROXY", default=""),
+        "msgid_domain": pick("REMOTE_BRIDGE_MSGID_DOMAIN", default=DEFAULT_MSGID_DOMAIN),
     }
+
+
+def _extract_message_id_from_fetch(fetch_data: Any) -> str:
+    """Parse exact Message-ID header from an IMAP FETCH response tuple list."""
+    if not fetch_data:
+        return ""
+    for item in fetch_data:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+            parsed = email.message_from_bytes(bytes(item[1]), policy=email.policy.default)
+            val = parsed.get("Message-ID")
+            if val:
+                return str(val).strip()
+    return ""
 
 
 class SmtpImapBell:
@@ -259,6 +299,7 @@ class SmtpImapBell:
         imap_host: str = "imap.gmail.com",
         ports: Sequence[int] = (587, 465),
         proxy: str = "",
+        msgid_domain: str = DEFAULT_MSGID_DOMAIN,
         timeout: float = 30.0,
         smtp_opener: Callable[[str, int, tuple[str, int] | None, float], Any] | None = None,
         imap_opener: Callable[[str, int, tuple[str, int] | None, float], Any] | None = None,
@@ -270,6 +311,7 @@ class SmtpImapBell:
         self.imap_host = (imap_host or "").strip()
         self.ports = tuple(int(p) for p in ports)
         self.proxy = parse_socks5_proxy(proxy) if proxy else None
+        self.msgid_domain = (msgid_domain or DEFAULT_MSGID_DOMAIN).strip()
         self.timeout = float(timeout)
         self._smtp_opener = smtp_opener or self._default_open_smtp
         self._imap_opener = imap_opener or self._default_open_imap
@@ -329,7 +371,7 @@ class SmtpImapBell:
         body: str,
         message_id: str | None = None,
     ) -> SmtpAttemptResult:
-        """Send one doorbell email.
+        """Send one doorbell email using RFC-5321 CRLF DATA bytes.
 
         Fallback routes are ONLY tried if failure happens BEFORE SMTP DATA submission.
         If an error occurs during/after DATA submission (timeout / socket drop), returns
@@ -350,8 +392,9 @@ class SmtpImapBell:
             subject,
             body,
             message_id=message_id,
+            msgid_domain=self.msgid_domain,
         )
-        raw_bytes = msg.as_bytes()
+        raw_bytes = msg.as_bytes(policy=email.policy.SMTP)
         last_error = "no_route_attempted"
         last_port: int | None = None
         last_proxy = ""
@@ -370,7 +413,6 @@ class SmtpImapBell:
                 else:
                     client.login(self.address, self.password)
 
-                # Explicit envelope sequence so we know whether DATA was submitted.
                 if hasattr(client, "mail") and hasattr(client, "rcpt") and hasattr(client, "data"):
                     code, resp = client.mail(self.address)
                     if code != 250:
@@ -426,8 +468,6 @@ class SmtpImapBell:
             except (OSError, smtplib.SMTPException) as exc:
                 elapsed = round(time.monotonic() - started, 3)
                 if data_submitted:
-                    # CRITICAL: DATA was already transmitted; server may have accepted it.
-                    # Never retry another port/proxy — mark unknown and require Message-ID verify.
                     return SmtpAttemptResult(
                         status="unknown",
                         ok=False,
@@ -458,9 +498,15 @@ class SmtpImapBell:
         )
 
     def verify_message_id(self, message_id: str, mailbox: str = "INBOX") -> dict[str, Any]:
-        """Verify whether the exact RFC-5322 ``Message-ID`` landed in IMAP inbox."""
+        """Verify whether the exact RFC-5322 ``Message-ID`` landed in IMAP inbox.
+
+        RFC 9051 ``SEARCH HEADER`` performs substring matching, so every candidate returned
+        by SEARCH is fetched via ``BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]`` and compared
+        by exact normalized Message-ID value.
+        """
         mid = (message_id or "").strip()
-        if not mid:
+        target_norm = normalize_message_id(mid)
+        if not target_norm:
             return {"ok": False, "found": False, "reason": "empty_message_id"}
         if not self.address or not self.password or not self.imap_host:
             return {"ok": False, "found": False, "reason": "missing_credentials"}
@@ -478,15 +524,23 @@ class SmtpImapBell:
                 typ, _ = client.select(mailbox, readonly=True)
                 if typ != "OK":
                     return {"ok": False, "found": False, "reason": f"select_failed:{typ}"}
-                # Strict exact Message-ID search — never fallback to Subject matching!
                 typ, data = client.search(None, "HEADER", "Message-ID", f'"{mid}"')
                 if typ != "OK":
                     return {"ok": False, "found": False, "reason": f"search_failed:{typ}"}
                 raw_ids = data[0].split() if data and data[0] else []
+                exact_matches = 0
+                for seq_id in raw_ids:
+                    ftyp, fdata = client.fetch(seq_id, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+                    if ftyp != "OK":
+                        continue
+                    header_mid = _extract_message_id_from_fetch(fdata)
+                    if normalize_message_id(header_mid) == target_norm:
+                        exact_matches += 1
                 return {
                     "ok": True,
-                    "found": len(raw_ids) > 0,
-                    "match_count": len(raw_ids),
+                    "found": exact_matches > 0,
+                    "match_count": exact_matches,
+                    "candidate_count": len(raw_ids),
                     "message_id": mid,
                     "mailbox": mailbox,
                 }

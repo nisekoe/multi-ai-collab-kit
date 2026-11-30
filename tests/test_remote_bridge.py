@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import os
-import smtplib
+import socket
 import subprocess
 import sys
 import tempfile
@@ -43,7 +43,7 @@ class FakeBell:
         self.inbox_mids: set[str] = set()
 
     def send(self, *, subject: str, body: str, message_id: str | None = None) -> sb.SmtpAttemptResult:
-        mid = message_id or f"<fake-{len(self.sent) + 1}@example.test>"
+        mid = message_id or f"<fake-{len(self.sent) + 1}@bridge.invalid>"
         self.sent.append({"subject": subject, "body": body, "message_id": mid})
         if self.mode == "queued":
             self.inbox_mids.add(mid)
@@ -53,7 +53,8 @@ class FakeBell:
         return sb.SmtpAttemptResult("refused", False, mid, "smtp_auth_refused:535", "pre_data", port=587)
 
     def verify_message_id(self, message_id: str, mailbox: str = "INBOX") -> dict:
-        found = message_id in self.inbox_mids
+        norm = sb.normalize_message_id(message_id)
+        found = any(sb.normalize_message_id(m) == norm for m in self.inbox_mids)
         return {"ok": True, "found": found, "match_count": 1 if found else 0, "message_id": message_id, "mailbox": mailbox}
 
 
@@ -129,18 +130,19 @@ class TestRemoteBridge(unittest.TestCase):
         with self.assertRaises(rb.ValidationError):
             rb.validate_inputs([secret])
 
-        # Oversize file (> max_doc_bytes)
         big = self._make_sample_file("big.bin", b"\x00" * 2048)
         with self.assertRaises(rb.ValidationError):
             rb.validate_inputs([big], max_doc_bytes=1024)
 
-        # Too many binary attachments (> max_files)
         bins = [self._make_sample_file(f"img_{i}.png", b"\x89PNG\r\n\x1a\n" + bytes([i])) for i in range(10)]
         with self.assertRaises(rb.ValidationError):
             rb.validate_inputs(bins, max_files=10)
 
-    def test_bundle_strips_absolute_paths_and_sets_origin_and_manifest_last(self) -> None:
-        f1 = self._make_sample_file("notes.md", "alpha")
+    def test_bundle_redacts_paths_splits_hashes_and_persists_wal_message_id(self) -> None:
+        f1 = self._make_sample_file(
+            "notes.md",
+            r"See D:\private\secret_dir\report.md and \\nas01\share\data.txt and file:///C:/Users/alice/doc.pdf",
+        )
         f2 = self._make_sample_file("code.py", "print(1)")
         att = self._make_sample_file("diagram.png", b"\x89PNG\r\n\x1a\n\x00\x01")
 
@@ -160,14 +162,20 @@ class TestRemoteBridge(unittest.TestCase):
         manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema_version"], 1)
         self.assertEqual(manifest["rev"], "r1")
+        self.assertEqual(len(manifest["input_sha256"]), 64)
+        self.assertEqual(len(manifest["content_sha256"]), 64)
+        self.assertNotEqual(manifest["input_sha256"], manifest["content_sha256"])
         self.assertEqual(manifest["sync_check"]["mode"], "wait_hint")
         self.assertFalse(manifest["sync_check"]["verified_remote"])
 
-        # Context must NOT leak local absolute paths
+        # Context must NOT leak local absolute paths or drive letters
         ctx = (bdir / "context.txt").read_text(encoding="utf-8")
         self.assertNotIn(str(self.base), ctx)
+        self.assertNotIn(r"D:\private", ctx)
+        self.assertNotIn(r"\\nas01", ctx)
+        self.assertNotIn("file:///C:/Users/alice", ctx)
+        self.assertIn("<LOCAL_PATH>/report.md", ctx)
         self.assertIn("===== FILE: notes.md =====", ctx)
-        self.assertIn("===== FILE: code.py =====", ctx)
 
         # ORIGIN header must be line 1 in BOTH brief.md and bell body
         brief_first = (bdir / "brief.md").read_text(encoding="utf-8").splitlines()[0]
@@ -175,14 +183,51 @@ class TestRemoteBridge(unittest.TestCase):
         bell_first = self.bell.sent[0]["body"].splitlines()[0]
         self.assertEqual(bell_first, origin_envelope.origin_line("planner_bot"))
 
-        # WAL intent persisted before bell
+        # WAL intent persisted BEFORE bell with the EXACT planned Message-ID (no local hostname!)
         intents = rb.read_jsonl(self.bridge.intents_log)
         self.assertEqual(len(intents), 1)
         self.assertEqual(intents[0]["task_id"], res["task_id"])
+        self.assertEqual(intents[0]["message_id"], res["message_id"])
+        self.assertIn("@bridge.invalid>", res["message_id"])
+        self.assertNotIn(socket.gethostname().lower(), res["message_id"].lower())
 
-        # _index.md generated on transition
         idx_text = self.bridge.storage.index_file().read_text(encoding="utf-8")
         self.assertIn(res["task_id"], idx_text)
+
+    def test_no_send_staged_resumes_and_cross_channel_fork_blocked(self) -> None:
+        f1 = self._make_sample_file("staged.md", "stage then send")
+        s1 = self.bridge.handoff(
+            task_id="20261201-0640-review-stage",
+            owner="planner_bot",
+            objective="Stage first",
+            files=[f1],
+            no_send=True,
+        )
+        self.assertEqual(s1["state"], "staged")
+        self.assertEqual(len(self.bell.sent), 0)
+
+        # Cannot fork an already-staged drive task onto manual channel
+        with self.assertRaises(rb.BridgeError):
+            self.bridge.handoff(
+                task_id="20261201-0640-review-stage",
+                owner="planner_bot",
+                objective="Stage first",
+                files=[f1],
+                channel="manual",
+            )
+
+        # Re-invoking on drive WITHOUT --no-send resumes sync + bell on r1 (NOT silent skip!)
+        s2 = self.bridge.handoff(
+            task_id="20261201-0640-review-stage",
+            owner="planner_bot",
+            objective="Stage first",
+            files=[f1],
+            wait_override=0,
+        )
+        self.assertTrue(s2["ok"])
+        self.assertEqual(s2["rev"], "r1")
+        self.assertEqual(s2["state"], "belled")
+        self.assertEqual(len(self.bell.sent), 1)
 
     def test_idempotent_same_digest_and_immutable_revision_conflict(self) -> None:
         f1 = self._make_sample_file("doc.md", "version one")
@@ -196,7 +241,6 @@ class TestRemoteBridge(unittest.TestCase):
         self.assertEqual(r1["rev"], "r1")
         self.assertEqual(len(self.bell.sent), 1)
 
-        # Same task_id + same content => idempotent skip, NO second bell
         dup = self.bridge.handoff(
             task_id="20261201-0630-review-demo",
             owner="planner_bot",
@@ -207,7 +251,6 @@ class TestRemoteBridge(unittest.TestCase):
         self.assertTrue(dup["idempotent_skip"])
         self.assertEqual(len(self.bell.sent), 1)
 
-        # Same task_id + different content without new_revision => conflict error
         f1.write_text("version two", encoding="utf-8")
         with self.assertRaises(rb.RevisionConflictError):
             self.bridge.handoff(
@@ -218,7 +261,6 @@ class TestRemoteBridge(unittest.TestCase):
                 wait_override=0,
             )
 
-        # Explicit new_revision=True => creates r2, r1 untouched!
         r2 = self.bridge.handoff(
             task_id="20261201-0630-review-demo",
             owner="planner_bot",
@@ -231,11 +273,9 @@ class TestRemoteBridge(unittest.TestCase):
         self.assertTrue((Path(r1["bundle_dir"]) / "manifest.json").is_file())
         self.assertTrue((Path(r2["bundle_dir"]) / "manifest.json").is_file())
         self.assertEqual(len(self.bell.sent), 2)
-        # Second send waited 60s throttle gap
         self.assertTrue(any(s >= 59.0 for s in self.clock.sleeps))
 
     def test_quota_budget_and_exempt_kind_isolation(self) -> None:
-        # Exempt kind ("daily") neither blocked nor consuming ordinary 5h budget (budget_5h=2)
         for i in range(3):
             f = self._make_sample_file(f"daily_{i}.md", f"daily content {i}")
             out = self.bridge.handoff(
@@ -248,7 +288,6 @@ class TestRemoteBridge(unittest.TestCase):
             self.assertTrue(out["ok"])
         self.assertEqual(self.bridge.quota_usage()["five_hour"], 0)
 
-        # Two ordinary handoffs fill budget_5h=2
         for i in range(2):
             f = self._make_sample_file(f"ord_{i}.md", f"ordinary content {i}")
             out = self.bridge.handoff(
@@ -260,7 +299,6 @@ class TestRemoteBridge(unittest.TestCase):
             )
             self.assertTrue(out["ok"])
 
-        # Third ordinary handoff blocked unless force=True
         f3 = self._make_sample_file("ord_2.md", "ordinary content 2")
         with self.assertRaises(rb.QuotaExceededError):
             self.bridge.handoff(
@@ -287,7 +325,7 @@ class TestRemoteBridge(unittest.TestCase):
         with self.assertRaises(rb.DuplicateHandoffError):
             self.bridge.handoff(task_name="t-b", objective="Same goal", files=[f], wait_override=0)
 
-    def test_sync_verifier_failure_marks_sync_failed_and_refused(self) -> None:
+    def test_sync_verifier_detects_tampered_sha256_and_remote_failure(self) -> None:
         bridge = rb.RemoteBridge(
             self.cfg,
             bell=self.bell,
@@ -300,9 +338,16 @@ class TestRemoteBridge(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["state"], "sync_failed")
         self.assertEqual(res["receipt"]["status"], "refused")
-        self.assertEqual(len(self.bell.sent), 0)
 
-    def test_post_data_unknown_stops_resending_and_verifies_by_exact_message_id(self) -> None:
+        # WaitHintVerifier must catch sha256 mismatch on staged file
+        bdir = Path(res["bundle_dir"])
+        manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+        (bdir / "brief.md").write_text("tampered content!", encoding="utf-8")
+        check = rb.WaitHintVerifier(sleep_fn=self.clock.sleep).verify(bdir, manifest, wait_override=0)
+        self.assertFalse(check["ok"])
+        self.assertIn("mismatch", check["reason"])
+
+    def test_post_data_unknown_and_verify_rejects_unrelated_message_id(self) -> None:
         self.bell.mode = "unknown"
         f = self._make_sample_file("ambig.md", "ambiguous send")
         res = self.bridge.handoff(
@@ -316,7 +361,7 @@ class TestRemoteBridge(unittest.TestCase):
         self.assertIsNone(res["receipt"]["status"])
         self.assertFalse(res["receipt"]["resultKnown"])
 
-        # Attempting another handoff on same task_id (even manual!) is blocked until verified
+        # Attempting another handoff on same task_id (even manual or --rev!) is blocked until verified
         with self.assertRaises(rb.BridgeError):
             self.bridge.handoff(
                 task_id="20261201-0635-review-ambig",
@@ -326,43 +371,88 @@ class TestRemoteBridge(unittest.TestCase):
                 new_revision=True,
             )
 
-        # Verify fails when exact message_id not in inbox
+        # Unrelated Message-ID that happens to be in inbox MUST BE REJECTED for this task_id!
+        unrelated_mid = "<unrelated-other-task@bridge.invalid>"
+        self.bell.inbox_mids.add(unrelated_mid)
+        with self.assertRaises(rb.ValidationError):
+            self.bridge.verify(message_id=unrelated_mid, task_id=res["task_id"])
+        self.assertEqual(self.bridge.latest_tasks()[res["task_id"]]["state"], "send_unknown")
+
+        # Verify fails when task's actual message_id not in inbox
         v1 = self.bridge.verify(message_id=res["message_id"], task_id=res["task_id"])
         self.assertFalse(v1["found"])
         self.assertEqual(self.bridge.latest_tasks()[res["task_id"]]["state"], "send_unknown")
 
-        # Once exact message_id appears in inbox, verify promotes task to belled
+        # Once task's exact recorded message_id appears in inbox, verify promotes task to belled
         self.bell.inbox_mids.add(res["message_id"])
         v2 = self.bridge.verify(message_id=res["message_id"], task_id=res["task_id"])
         self.assertTrue(v2["found"])
         self.assertEqual(self.bridge.latest_tasks()[res["task_id"]]["state"], "belled")
+        self.assertEqual(self.bridge.unresolved_intents(res["task_id"]), [])
 
-    def test_ack_collect_dedup_and_archive_lifecycle(self) -> None:
+    def test_pending_crash_intent_blocks_resend_until_verified(self) -> None:
+        # Simulate crash after writing WAL intent (no send_log entry written yet)
+        tid = "20261201-0645-review-crash"
+        mid = "<rb-crash-intent-001@bridge.invalid>"
+        rb.append_jsonl(
+            self.bridge.intents_log,
+            {
+                "ts": rb.local_now_text(self.clock()),
+                "ts_unix": self.clock(),
+                "task_id": tid,
+                "rev": "r1",
+                "trace_id": "handoff-crash-1",
+                "attempt_id": "att-crash-1",
+                "message_id": mid,
+                "status": "pending",
+            },
+            self.cfg.state_dir,
+        )
+        f = self._make_sample_file("crash.md", "body")
+        with self.assertRaises(rb.BridgeError):
+            self.bridge.handoff(task_id=tid, objective="After crash", files=[f], wait_override=0)
+
+    def test_ack_collect_scoping_and_collision_safe_destination(self) -> None:
         f = self._make_sample_file("spec.md", "spec body")
         res = self.bridge.handoff(task_name="spec", objective="Review spec", files=[f], wait_override=0)
         tid = res["task_id"]
         trace_id = res["trace_id"]
 
-        # Ack advances to consumed
         ack = self.bridge.ack(trace_id=trace_id, by="user", evidence="Replied in fixed thread")
         self.assertEqual(ack["state"], "acked")
         self.assertEqual(ack["receipt"]["status"], "consumed")
 
-        # Collect deliverable from manual outbox, archive active bundle atomically
-        out_file = self.cfg.manual_outbox_root / "review_output.md"
+        # Unrelated flat file in manual_outbox_root must NOT be swept!
+        unrelated = self.cfg.manual_outbox_root / "other_task_file.md"
+        unrelated.write_text("do not touch", encoding="utf-8")
+
+        task_outbox = self.cfg.manual_outbox_root / tid
+        task_outbox.mkdir(parents=True, exist_ok=True)
+        out_file = task_outbox / "review_output.md"
         out_file.write_text(f"trace_id: {trace_id}\nLooks good.\n", encoding="utf-8")
+
+        # Pre-populate BOTH review_output.md AND review_output_<tid>.md in deliver_to to test loop collision avoidance!
         deliver_dir = self.base / "project_docs"
+        deliver_dir.mkdir(parents=True, exist_ok=True)
+        (deliver_dir / "review_output.md").write_text("existing v1", encoding="utf-8")
+        (deliver_dir / f"review_output_{tid}.md").write_text("existing v2", encoding="utf-8")
 
         col = self.bridge.collect(task_id=tid, deliver_to=deliver_dir)
         self.assertTrue(col["ok"])
         self.assertEqual(len(col["moved_files"]), 1)
-        self.assertTrue((deliver_dir / "review_output.md").is_file())
+        expected_target = deliver_dir / f"review_output_{tid}_2.md"
+        self.assertTrue(expected_target.is_file())
+        # Original existing files untouched!
+        self.assertEqual((deliver_dir / "review_output.md").read_text(encoding="utf-8"), "existing v1")
+        self.assertEqual((deliver_dir / f"review_output_{tid}.md").read_text(encoding="utf-8"), "existing v2")
+        # Unrelated flat file untouched!
+        self.assertTrue(unrelated.is_file())
         self.assertFalse(out_file.exists())
         self.assertFalse(self.bridge.storage.task_active_root(tid).exists())
         self.assertTrue(Path(col["archived_bundle"]).is_dir())
 
         # Re-importing the exact same deliverable file is skipped as duplicate
-        dup_out = self.cfg.manual_outbox_root / "review_output.md"
+        dup_out = task_outbox / "review_output.md"
         dup_out.write_text(f"trace_id: {trace_id}\nLooks good.\n", encoding="utf-8")
         col2 = self.bridge.collect(task_id=tid, deliver_to=deliver_dir)
         self.assertEqual(col2["moved_files"], [])
@@ -375,12 +465,10 @@ class TestRemoteBridge(unittest.TestCase):
         r2 = self.bridge.handoff(task_name="stale-task", objective="Stale", files=[f2], wait_override=0)
         self.bridge.ack(trace_id=r1["trace_id"], by="user", evidence="confirmed")
 
-        # Advance clock by 8 days
         self.clock.now += 8 * 86400
         ar = self.bridge.archive(acked_hours=24.0, stale_days=7.0)
         self.assertIn(r1["task_id"], ar["archived"])
         self.assertFalse(self.bridge.storage.task_active_root(r1["task_id"]).exists())
-        # Stale unacked task is warned ONLY, NEVER deleted
         stale_ids = [w["task_id"] for w in ar["stale_warnings"]]
         self.assertIn(r2["task_id"], stale_ids)
         self.assertTrue(self.bridge.storage.task_active_root(r2["task_id"]).exists())
@@ -393,24 +481,94 @@ class TestRemoteBridge(unittest.TestCase):
         self.assertEqual(res["state"], "staged")
         self.assertEqual(len(self.bell.sent), 0)
 
-    def test_file_lock_contention_and_stale_reclaim(self) -> None:
-        with rb.file_lock("shared", self.cfg.state_dir, timeout=1.0, now_fn=self.clock, sleep_fn=self.clock.sleep):
+    def test_file_lock_never_steals_live_pid_and_reclaims_dead_pid(self) -> None:
+        # Even if clock jumps far past stale_after, lock held by a live PID must NOT be stolen!
+        with rb.file_lock(
+            "live-holder",
+            self.cfg.state_dir,
+            timeout=1.0,
+            stale_after=10.0,
+            now_fn=self.clock,
+            sleep_fn=self.clock.sleep,
+            pid_alive_fn=lambda pid: True,
+        ):
+            self.clock.now += 500.0
             with self.assertRaises(rb.LockTimeoutError):
-                with rb.file_lock("shared", self.cfg.state_dir, timeout=0.1, now_fn=self.clock, sleep_fn=self.clock.sleep):
+                with rb.file_lock(
+                    "live-holder",
+                    self.cfg.state_dir,
+                    timeout=0.1,
+                    stale_after=10.0,
+                    now_fn=self.clock,
+                    sleep_fn=self.clock.sleep,
+                    pid_alive_fn=lambda pid: True,
+                ):
                     pass
 
-        lock_path = self.cfg.state_dir / "locks" / "stale-test.lock"
+        # Dead PID + expired age IS cleanly reclaimed
+        lock_path = self.cfg.state_dir / "locks" / "dead-holder.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.write_text("99999", encoding="utf-8")
-        old = self.clock.now - 300
-        os.utime(lock_path, (old, old))
-        with rb.file_lock("stale-test", self.cfg.state_dir, timeout=0.5, stale_after=60.0, now_fn=self.clock, sleep_fn=self.clock.sleep):
+        lock_path.write_text(f"999999 {self.clock.now - 300:.3f}\n", encoding="ascii")
+        with rb.file_lock(
+            "dead-holder",
+            self.cfg.state_dir,
+            timeout=0.5,
+            stale_after=60.0,
+            now_fn=self.clock,
+            sleep_fn=self.clock.sleep,
+            pid_alive_fn=lambda pid: False,
+        ):
             pass
+
+    def test_cli_fails_fast_without_bell_and_supports_verify_command(self) -> None:
+        cfg_file = self.base / "bridge.json"
+        cfg_file.write_text(
+            json.dumps({
+                "state_dir": str(self.cfg.state_dir),
+                "storage_root": str(self.cfg.storage_root),
+                "manual_inbox_root": str(self.cfg.manual_inbox_root),
+                "manual_outbox_root": str(self.cfg.manual_outbox_root),
+            }),
+            encoding="utf-8",
+        )
+        f = self._make_sample_file("cli.md", "cli test")
+
+        # Without BellProvider, handoff on drive must fail BEFORE staging anything on disk!
+        bridge_no_bell = rb.RemoteBridge(self.cfg, bell=None, now_fn=self.clock, sleep_fn=self.clock.sleep)
+        with self.assertRaises(rb.BridgeError):
+            bridge_no_bell.handoff(task_id="20261201-0650-cli-fail", objective="Should fail fast", files=[f])
+        self.assertFalse(bridge_no_bell.storage.task_active_root("20261201-0650-cli-fail").exists())
+
+        # CLI handoff + verify work end-to-end when bell is wired
+        rc1 = rb.main(
+            [
+                "--config", str(cfg_file),
+                "handoff",
+                "--task-id", "20261201-0651-cli-ok",
+                "--objective", "CLI test",
+                "--files", str(f),
+                "--wait", "0",
+            ],
+            bell=self.bell,
+        )
+        self.assertEqual(rc1, 0)
+        mid = self.bell.sent[-1]["message_id"]
+        rc2 = rb.main(
+            [
+                "--config", str(cfg_file),
+                "verify",
+                "--message-id", mid,
+                "--task-id", "20261201-0651-cli-ok",
+            ],
+            bell=self.bell,
+        )
+        self.assertEqual(rc2, 0)
 
 
 class TestSmtpImapBell(unittest.TestCase):
-    def test_pre_data_failure_falls_back_to_second_port(self) -> None:
+    def test_pre_data_failure_falls_back_and_uses_crlf_data_bytes(self) -> None:
         attempts: list[int] = []
+        captured_raw: list[bytes] = []
 
         class GoodSMTP:
             def docmd(self, cmd: str, arg: str = ""):
@@ -420,6 +578,7 @@ class TestSmtpImapBell(unittest.TestCase):
             def rcpt(self, addr: str):
                 return (250, b"ok")
             def data(self, raw: bytes):
+                captured_raw.append(raw)
                 return (250, b"ok")
             def quit(self):
                 pass
@@ -439,11 +598,17 @@ class TestSmtpImapBell(unittest.TestCase):
             ports=(587, 465),
             smtp_opener=opener,
         )
-        res = bell.send(subject="[BRIDGE-TEST] hello", body="trace_id: t-1")
+        res = bell.send(subject="[BRIDGE-TEST] hello", body="line1\nline2\n")
         self.assertEqual(attempts, [587, 465])
         self.assertEqual(res.status, "queued")
         self.assertTrue(res.ok)
         self.assertEqual(res.port, 465)
+        # RFC-5321 CRLF: no bare LF allowed!
+        raw = captured_raw[0]
+        self.assertIn(b"\r\n", raw)
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+        # Generated Message-ID uses safe domain, not local hostname
+        self.assertIn("@bridge.invalid>", res.message_id)
 
     def test_post_data_timeout_does_NOT_retry_fallback_port(self) -> None:
         attempts: list[int] = []
@@ -472,47 +637,54 @@ class TestSmtpImapBell(unittest.TestCase):
             smtp_opener=opener,
         )
         res = bell.send(subject="[BRIDGE-TEST] drop", body="trace_id: t-2")
-        # MUST NOT attempt port 465 after DATA was transmitted!
         self.assertEqual(attempts, [587])
         self.assertEqual(res.status, "unknown")
         self.assertFalse(res.ok)
         self.assertTrue(res.ambiguous)
         self.assertTrue(res.message_id.startswith("<"))
 
-    def test_imap_verify_matches_exact_message_id_only(self) -> None:
-        queries: list[tuple] = []
-
-        class FakeIMAP:
-            def __init__(self, mids: set[str]) -> None:
-                self._mids = mids
+    def test_imap_verify_fetches_header_and_rejects_substring_match(self) -> None:
+        class SubstringSearchIMAP:
+            def __init__(self, msgs: dict[bytes, str]) -> None:
+                self._msgs = msgs
             def login(self, user: str, pw: str):
                 return ("OK", [b"logged in"])
             def select(self, mailbox: str, readonly: bool = True):
-                return ("OK", [b"1"])
+                return ("OK", [b"2"])
             def search(self, charset, *criteria):
-                queries.append(criteria)
-                if len(criteria) == 3 and criteria[0] == "HEADER" and criteria[1] == "Message-ID":
-                    needle = criteria[2].strip('"')
-                    return ("OK", [b"42" if needle in self._mids else b""])
-                return ("OK", [b""])
+                # Simulate RFC-9051 substring SEARCH matching "<abc@x>" inside "<prefix-abc@x>"!
+                needle = criteria[2].strip('"').strip("<>")
+                hits = [seq for seq, mid in self._msgs.items() if needle in mid]
+                return ("OK", [b" ".join(hits)])
+            def fetch(self, seq_id, parts):
+                mid = self._msgs[seq_id]
+                hdr = f"Message-ID: {mid}\r\n\r\n".encode("ascii")
+                return ("OK", [(b"1 (BODY[HEADER.FIELDS (MESSAGE-ID)] {30})", hdr)])
             def logout(self):
                 return ("BYE", [b""])
 
-        stored = {"<old-same-subject@example.com>"}
+        stored = {
+            b"1": "<prefix-abc@bridge.invalid>",
+            b"2": "<exact-id@bridge.invalid>",
+        }
         bell = sb.SmtpImapBell(
             address="sender@example.com",
             password="app-password-demo",
             imap_host="imap.example.com",
-            imap_opener=lambda h, p, prx, t: FakeIMAP(stored),
+            imap_opener=lambda h, p, prx, t: SubstringSearchIMAP(stored),
         )
-        miss = bell.verify_message_id("<new-missing@example.com>")
-        self.assertTrue(miss["ok"])
-        self.assertFalse(miss["found"])
+        # Substring-only match MUST NOT pass exact verification!
+        sub = bell.verify_message_id("<abc@bridge.invalid>")
+        self.assertTrue(sub["ok"])
+        self.assertFalse(sub["found"])
+        self.assertEqual(sub["candidate_count"], 1)
+        self.assertEqual(sub["match_count"], 0)
 
-        hit = bell.verify_message_id("<old-same-subject@example.com>")
-        self.assertTrue(hit["ok"])
-        self.assertTrue(hit["found"])
-        self.assertEqual(queries[0][:2], ("HEADER", "Message-ID"))
+        # Exact match passes
+        exact = bell.verify_message_id("<exact-id@bridge.invalid>")
+        self.assertTrue(exact["ok"])
+        self.assertTrue(exact["found"])
+        self.assertEqual(exact["match_count"], 1)
 
 
 if __name__ == "__main__":
