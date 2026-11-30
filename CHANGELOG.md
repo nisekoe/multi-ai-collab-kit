@@ -1,5 +1,14 @@
 # 变更记录
 
+## 0.8.1（2026-11-30）
+
+- **Codex 冷启动草稿补发与 DSH 新会话工作区钉住**（含 `a799411`）：
+  - `tools/codex_draft.py`：唤起前枚举 Win32 可见 Codex 桌面端窗口；冷启动时后台轮询（0.3 秒间隔、20 秒上限）并在窗口可见 1.5 秒后补发一次 `codex://threads/new` 深链，避免冷启动草稿静默丢失。
+  - `tools/dsh_draft.py` / `tools/reach_dsh.py` / `tools/card_service.py`：一键新建 DSH 会话时从 `workspace.json` 反查真实 `workspaceId` 归组（回落默认工作区），并在卡片选项描述展示 `cordis.patch.yml` 的当前默认模型。
+- **`safe_write.py` 支持 `.bat` / `.cmd` 强制 CRLF**：
+  - `tools/safe_write.py` 新增 `CRLF_REQUIRED_EXTS = {".bat", ".cmd"}`，写入与追加时先归一再统一转为 CRLF，`--check` 体检按 CRLF 校验，避免 `cmd.exe` 遇 LF 换行解析报错。
+- **测试补齐**：新增 `tests/test_codex_draft.py`、扩展 `tests/test_dsh_card.py` 与 `tests/test_safe_write.py`（`.bat/.cmd` CRLF 用例）。
+
 ## 0.8.0（2026-11-26）
 
 - **轻量核心服务统一自愈底座（`service_ensure.py` v2）＋真实桌面与 Tk 心跳健康检查（`card_service.py` v5）**：

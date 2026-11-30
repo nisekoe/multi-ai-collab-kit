@@ -123,6 +123,20 @@ if __name__ == "__main__":
     probs = mod.inspect(target4)
     check("④c 落盘结果体检干净", probs == [], probs)
 
+    # ④d .bat/.cmd 必须强制 CRLF 落盘，且 --check 抓裸 LF
+    bat_in = wf("case4d.txt", "@echo off\nchcp 65001 >nul\necho ok\n")
+    target4d = os.path.join(TMP, "case4d.bat")
+    rc, out = run_cli("--file", target4d, "--text-file", bat_in)
+    disk4d = open(target4d, "rb").read()
+    check("④d .bat 强制 CRLF 落盘", rc == 0 and b"\r\n" in disk4d and b"\n" not in disk4d.replace(b"\r\n", b""), (rc, disk4d))
+    rc_chk, out_chk = run_cli("--check", target4d)
+    check("④e .bat CRLF 体检干净", rc_chk == 0 and "CRLF" in out_chk, (rc_chk, out_chk[:160]))
+    bad_cmd = os.path.join(TMP, "case4f.cmd")
+    with open(bad_cmd, "wb") as fh:
+        fh.write(b"@echo off\necho bare lf\n")
+    probs_cmd = mod.inspect(bad_cmd)
+    check("④f 体检抓到 .cmd 裸 LF", any("CRLF" in p for p in probs_cmd), probs_cmd)
+
     # ---------------------------------------------------------------- ⑥ 写完必须能解析
     # 2026-11-12 14:2x（用户："JSON 的编写也在符号上翻车了，能不能一并纳入"）
     # 事实：我往 强制入口.json 写 Windows 路径时用了 `\w`，JSON 非法转义，整份读不了。

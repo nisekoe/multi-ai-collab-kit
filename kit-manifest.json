@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "channel": "stable",
-  "releasedAt": "2026-11-26",
+  "releasedAt": "2026-11-30",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-0.8.0.zip",
-      "sha256": "66b59efde58406a98f1587ef71e599db39437a1836e8eeb1fe638221a3fcb42c",
-      "size": 244477
+      "name": "kit-0.8.1.zip",
+      "sha256": "3ba5764e00ffbb3e9070ce69bec3180ec37327f43c4ac6290aaf1274f69e6ea1",
+      "size": 249805
     }
   ],
   "plugins": [],
-  "notes": "轻量核心服务自愈底座 service_ensure v2、卡片服务 v5（Tk 心跳与原子写）及 DSH 候选标题补全"
+  "notes": "Codex 冷启动草稿补发、DSH 新会话工作区钉住与默认模型展示、safe_write 支持 .bat/.cmd 强制 CRLF"
 }

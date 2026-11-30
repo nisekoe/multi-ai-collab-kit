@@ -10,8 +10,10 @@ r"""safe_write：写文本文件的**唯一入口**（P0-2，2026-11-12）。
     CRLF/LF 混用（增量读按行长度推进会算错）。
 
 它做五件事
-    1. **统一编码**：UTF-8 **无 BOM** + **LF** 换行。例外：`.ps1/.psm1` **必须有 BOM**
-       （Windows PowerShell 5.1 靠 BOM 才认 UTF-8，否则按 GBK 解析，含中文必崩）。
+    1. **统一编码**：UTF-8 **无 BOM**；换行默认 **LF**，两处例外：
+       - `.ps1/.psm1` **必须有 BOM**（Windows PowerShell 5.1 靠 BOM 才认 UTF-8，否则按 GBK 解析，含中文必崩）；
+       - `.bat/.cmd` 必须 **CRLF**（cmd.exe 遇 LF 解析不稳，实测 `chcp ... >nul` 后跟带引号路径会报
+         "nul is not recognized"）。
     2. **拒写控制字符**（除 `\t` `\n` `\r`）：命中就报行号、一个字节都不写。
        G1b 那种"反引号+字母"坏法肉眼看不见，只能在这里挡住。
     3. **写完必须能解析**（2026-11-12 14:2x 加）：`.json` 要 `json.loads` 过、`.jsonl` 每行都要过、
@@ -81,6 +83,9 @@ from datetime import datetime
 
 # .ps1/.psm1 在 Windows PowerShell 5.1 下**必须**有 BOM
 BOM_REQUIRED_EXTS = {".ps1", ".psm1"}
+# .bat/.cmd 走 CRLF：cmd.exe 用 LF 时解析不稳（实测「chcp ... >nul」后跟带引号路径会报
+# "nul is not recognized"），所以这两个扩展名与其余文本文件相反，必须 CRLF。
+CRLF_REQUIRED_EXTS = {".bat", ".cmd"}
 # 允许本工具写的文本扩展名（防止被拿去写二进制）
 TEXT_EXTS = {
     ".md", ".py", ".json", ".jsonl", ".yaml", ".yml", ".ps1", ".psm1", ".cmd", ".bat",
@@ -235,7 +240,15 @@ def build_bytes(path: str, text: str, *, force_bom=None, allow_crlf=False,
         raise SafeWriteError(2, "不写非文本扩展名 %s（本工具只管文本文件）" % ext)
 
     warnings: list[str] = []
-    if allow_crlf:
+    if ext in CRLF_REQUIRED_EXTS and not allow_crlf:
+        # .bat/.cmd：先归一成 LF，再统一转 CRLF（避免 CRCRLF），确保没有裸 LF。
+        out_text, n_fixed = normalize_newlines(text)
+        if n_fixed:
+            warnings.append("已把 %d 处 CRLF/CR 归一，再统一转成 CRLF（.bat/.cmd 要求）" % n_fixed)
+        elif "\n" in text and "\r\n" not in text:
+            warnings.append("已把 LF 换成 CRLF（.bat/.cmd 要求）")
+        out_text = out_text.replace("\n", "\r\n")
+    elif allow_crlf:
         out_text = text
     else:
         out_text, n_fixed = normalize_newlines(text)
@@ -301,7 +314,12 @@ def inspect(path: str) -> list[str]:
 
     crlf = text.count("\r\n")
     bare_cr = text.count("\r") - crlf
-    if crlf or bare_cr:
+    if ext in CRLF_REQUIRED_EXTS:
+        bare_lf = text.count("\n") - crlf
+        if bare_lf or bare_cr:
+            problems.append("换行不是纯 CRLF：裸 LF %d 处、裸 CR %d 处（.bat/.cmd 要求 CRLF）"
+                            % (bare_lf, bare_cr))
+    elif crlf or bare_cr:
         problems.append("换行不是纯 LF：CRLF %d 处、裸 CR %d 处" % (crlf, bare_cr))
 
     hits = find_control_chars(text)
@@ -343,7 +361,12 @@ def append_text(path: str, text: str, *, allow_crlf: bool = False,
             6, "拒写：.json 不能追加（追加后就不再是合法 JSON）。要改就整篇重写：去掉 --append。")
 
     warnings: list[str] = []
-    if allow_crlf:
+    if ext in CRLF_REQUIRED_EXTS and not allow_crlf:
+        out_text, n_fixed = normalize_newlines(text)
+        if n_fixed:
+            warnings.append("已把 %d 处 CRLF/CR 归一，再统一转成 CRLF（.bat/.cmd 要求）" % n_fixed)
+        out_text = out_text.replace("\n", "\r\n")
+    elif allow_crlf:
         out_text = text
     else:
         out_text, n_fixed = normalize_newlines(text)
@@ -457,7 +480,8 @@ def main(argv=None) -> int:
     ap.add_argument("--append", action="store_true",
                     help="追加而不是整篇重写（账本/jsonl/日志用这个）")
     ap.add_argument("--backup", action="store_true", help="写前备份到 .bak-时间戳")
-    ap.add_argument("--allow-crlf", action="store_true", help="保留原换行（默认归一成 LF）")
+    ap.add_argument("--allow-crlf", action="store_true",
+                    help="保留原换行（默认：普通文件归一成 LF，.bat/.cmd 强制 CRLF）")
     ap.add_argument("--allow-replacement", action="store_true",
                     help="允许正文含 U+FFFD 替换符（只用于重写已知的历史残档；默认拒写，退出码 7）")
     ap.add_argument("--mkdir", action="store_true", help="父目录不存在就建")
@@ -470,7 +494,9 @@ def main(argv=None) -> int:
             problems = inspect(args.check)
             print("=== safe_write 体检：%s" % args.check)
             if not problems:
-                print("    干净：UTF-8 编码合规、LF 换行、无控制字符、BOM 符合扩展名要求。")
+                nl = ("CRLF" if os.path.splitext(args.check)[1].lower() in CRLF_REQUIRED_EXTS
+                      else "LF")
+                print("    干净：UTF-8 编码合规、%s 换行、无控制字符、BOM 符合扩展名要求。" % nl)
                 return 0
             print("    发现 %d 项违规：" % len(problems))
             for p in problems:
@@ -514,8 +540,9 @@ def main(argv=None) -> int:
         print("    %d 字节 / %d 字 / sha1 %s" % (plan["bytes"], len(plan["text"]), plan["sha1"][:12]))
         if plan.get("appended"):
             print("    追加后文件共 %d 字节" % plan["total_bytes"])
-        print("    编码：UTF-8 %s / 换行：LF"
-              % ("带 BOM（.ps1 必需）" if plan["bom"] else "无 BOM"))
+        nl = ("CRLF" if os.path.splitext(args.file)[1].lower() in CRLF_REQUIRED_EXTS else "LF")
+        print("    编码：UTF-8 %s / 换行：%s"
+              % ("带 BOM（.ps1 必需）" if plan["bom"] else "无 BOM", nl))
         for w in plan["warnings"]:
             print("    提示：", w)
         if plan.get("backup"):
