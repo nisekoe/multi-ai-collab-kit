@@ -1,0 +1,16 @@
+{
+  "state_dir": "./_state/remote_bridge",
+  "storage_root": "./cloud_mirror",
+  "handoff_namespace": "AI-Handoff",
+  "manual_inbox_root": "./manual/inbox",
+  "manual_outbox_root": "./manual/outbox",
+  "tag_handoff": "[BRIDGE-HANDOFF]",
+  "tag_test": "[BRIDGE-TEST]",
+  "min_gap_sec": 60,
+  "budget_5h": 12,
+  "budget_daily": 30,
+  "dedupe_hours": 24,
+  "max_files": 10,
+  "max_doc_bytes": 104857600,
+  "max_video_bytes": 2147483648
+}
