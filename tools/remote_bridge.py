@@ -63,6 +63,7 @@ TEXT_EXTS = {
     ".ps1", ".cmd", ".bat", ".sh", ".sql", ".csv", ".xml", ".rst", ".log",
 }
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+CLOUD_POINTER_EXTS = {".gdoc", ".gsheet", ".gslides", ".gsite", ".gdraw", ".gform"}
 
 SENSITIVE_PATTERNS = (
     ".env",
@@ -1476,20 +1477,34 @@ class RemoteBridge:
             raise BridgeError(f"找不到 task_id={task_id} 的交接记录")
 
         candidates: list[Path] = []
+        skipped_pointers: list[str] = []
         if source_file is not None:
             p = Path(source_file).resolve()
             if not p.is_file():
                 raise ValidationError(f"指定收货文件不存在：{source_file}")
+            if p.suffix.lower() in CLOUD_POINTER_EXTS:
+                raise ValidationError(f"指定文件为云端文档指针（{p.suffix}），非纯文本/二进制交付件：{p.name}")
             candidates.append(p)
         else:
             for root in (self.storage.outbox_dir() / task_id, Path(self.cfg.manual_outbox_root) / task_id):
-                if root.is_dir():
-                    for child in sorted(root.iterdir()):
-                        if child.is_file() and child.name.lower() != "readme.md":
-                            candidates.append(child)
+                if not root.is_dir():
+                    continue
+                scan_dirs = [root]
+                for sub in sorted(root.iterdir()):
+                    if sub.is_dir() and re.fullmatch(r"r\d+", sub.name):
+                        scan_dirs.append(sub)
+                for sdir in scan_dirs:
+                    for child in sorted(sdir.iterdir()):
+                        if not child.is_file() or child.name.lower() == "readme.md":
+                            continue
+                        if child.suffix.lower() in CLOUD_POINTER_EXTS:
+                            skipped_pointers.append(child.name)
+                            continue
+                        candidates.append(child)
         if not candidates:
+            hint = f"（已跳过云端指针：{', '.join(skipped_pointers)}）" if skipped_pointers else ""
             raise BridgeError(
-                f"outbox 中未找到任务 {task_id} 专属目录下的待收货文件（或请显式传 --source-file）"
+                f"outbox 中未找到任务 {task_id} 专属目录下的待收货文件{hint}（或请显式传 --source-file）"
             )
 
         dest_dir = Path(deliver_to).expanduser().resolve()
@@ -1565,6 +1580,7 @@ class RemoteBridge:
             "task_id": task_id,
             "moved_files": moved_files,
             "skipped_duplicates": skipped_dups,
+            "skipped_pointers": skipped_pointers,
             "archived_bundle": str(archived_bundle) if archived_bundle else "",
             "state": "archived",
         }

@@ -490,6 +490,27 @@ class TestRemoteBridge(unittest.TestCase):
         self.assertEqual(col2["moved_files"], [])
         self.assertEqual(col2["skipped_duplicates"], ["review_output.md"])
 
+    def test_collect_skips_gdoc_pointers_and_scans_cloud_rev_subdir(self) -> None:
+        f = self._make_sample_file("write_test.md", "please write result")
+        res = self.bridge.handoff(task_name="write-test", objective="Write to cloud outbox", files=[f], wait_override=0)
+        tid = res["task_id"]
+        trace_id = res["trace_id"]
+
+        cloud_r1 = self.bridge.storage.outbox_dir() / tid / "r1"
+        cloud_r1.mkdir(parents=True, exist_ok=True)
+        # Simulated Google Docs pointer converted by Drive alongside actual plain-text result
+        (cloud_r1 / "result.gdoc").write_text('{"url":"https://docs.google.com/fake"}', encoding="utf-8")
+        (cloud_r1 / "result-2.md").write_text(f"trace_id: {trace_id}\nWrite OK\n", encoding="utf-8")
+
+        deliver_dir = self.base / "cloud_collected"
+        col = self.bridge.collect(task_id=tid, deliver_to=deliver_dir)
+        self.assertTrue(col["ok"])
+        self.assertEqual(col["skipped_pointers"], ["result.gdoc"])
+        self.assertEqual(len(col["moved_files"]), 1)
+        self.assertTrue((deliver_dir / "result-2.md").is_file())
+        self.assertFalse((deliver_dir / "result.gdoc").exists())
+        self.assertTrue((cloud_r1 / "result.gdoc").is_file())
+
     def test_archive_aged_acked_and_warn_stale_without_deleting(self) -> None:
         f1 = self._make_sample_file("a.md", "task a")
         f2 = self._make_sample_file("b.md", "task b")

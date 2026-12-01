@@ -1,0 +1,29 @@
+{
+  "source_root": "./context_sources",
+  "output_root": "./cloud_mirror/AI-Brain",
+  "policy_version": "1.0",
+  "as_of": "2026-12-01",
+  "sources": {
+    "readme": "readme.md",
+    "framework": "framework.md",
+    "skills": "skills.md",
+    "projects": "projects.json",
+    "milestones": "milestones.json",
+    "events": "events.json",
+    "recent": "recent.json"
+  },
+  "file_budgets": {
+    "README.md": 3000,
+    "framework.md": 6000,
+    "skills.md": 5000,
+    "timeline.md": 15000,
+    "recent.md": 4000,
+    "manifest.json": 2000
+  },
+  "total_budget": 35000,
+  "milestone_max_items": 15,
+  "milestone_max_bytes": 3000,
+  "timeline_index_max_bytes": 12000,
+  "timeline_days": 90,
+  "recent_days": 14
+}
