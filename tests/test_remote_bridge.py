@@ -617,6 +617,30 @@ class TestRemoteBridge(unittest.TestCase):
         )
         self.assertEqual(rc2, 0)
 
+    def test_origin_addr_locks_first_nonempty_and_never_leaks_to_bell(self) -> None:
+        src = self._make_sample_file("note.md", "hello")
+        res = self.bridge.handoff(
+            task_name="origin-test",
+            objective="Verify origin_addr privacy",
+            files=[src],
+            no_send=True,
+            origin_addr="porta|antigravity|conv-secret-1",
+        )
+        self.assertTrue(res["ok"])
+        res2 = self.bridge.handoff(
+            task_id=res["task_id"],
+            objective="Verify origin_addr privacy",
+            files=[src],
+            no_send=False,
+            origin_addr="porta|antigravity|conv-other-2",
+        )
+        self.assertTrue(res2["ok"])
+        rows = rb.read_jsonl(self.bridge.handoffs_log)
+        self.assertEqual(rows[-1]["origin_addr"], "porta|antigravity|conv-secret-1")
+        self.assertTrue(rows[-1]["auto_wake"])
+        self.assertNotIn("conv-secret-1", self.bell.sent[-1]["body"])
+        self.assertNotIn("porta|antigravity", self.bell.sent[-1]["body"])
+
 
 class TestSmtpImapBell(unittest.TestCase):
     def test_pre_data_failure_falls_back_and_uses_crlf_data_bytes(self) -> None:

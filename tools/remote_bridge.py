@@ -824,6 +824,23 @@ class RemoteBridge:
             with file_lock("index-rewrite", self.state_dir, timeout=10.0, now_fn=self._now, sleep_fn=self._sleep):
                 self._rewrite_index_unlocked()
 
+    def _resolve_origin_addr(self, task_id: str, rev: str, trace_id: str, explicit: str = "") -> str:
+        """同一 (task_id, rev, trace_id) 三元组固定首次非空精确回程地址；缺任一项不继承。"""
+        fallback = (explicit or "").strip()
+        if not (task_id and rev and trace_id):
+            return fallback
+        for row in read_jsonl(self.handoffs_log):
+            if str(row.get("task_id") or "") != task_id:
+                continue
+            if str(row.get("rev") or "") != rev:
+                continue
+            if str(row.get("trace_id") or "") != trace_id:
+                continue
+            addr = str(row.get("origin_addr") or "").strip()
+            if addr:
+                return addr
+        return fallback
+
     # ── Core Handoff Flow ────────────────────────────────────────────────
 
     def handoff(
@@ -846,6 +863,8 @@ class RemoteBridge:
         allow_sensitive: bool = False,
         allow_oversize: bool = False,
         tag: str | None = None,
+        origin_addr: str = "",
+        auto_wake: bool | None = None,
     ) -> dict[str, Any]:
         """Stage a Task Bundle (files first, manifest.json last) and optionally ring the bell."""
         objective = (objective or "").strip()
@@ -1109,7 +1128,12 @@ class RemoteBridge:
                     "state": "staged",
                     "created_at": manifest["created_at"],
                     "created_unix": now,
+                    **({"origin_addr": self._resolve_origin_addr(tid, rev, trace_id, origin_addr)}
+                       if self._resolve_origin_addr(tid, rev, trace_id, origin_addr) else {}),
                 })
+
+            resolved_origin_addr = self._resolve_origin_addr(tid, rev, trace_id, origin_addr)
+            resolved_auto_wake = (chosen_channel == "drive") if auto_wake is None else bool(auto_wake)
 
             if chosen_channel == "manual" or no_send:
                 return {
@@ -1162,6 +1186,7 @@ class RemoteBridge:
                 "channel": chosen_channel,
                 "state": "ready_to_bell",
                 "sync_check": manifest["sync_check"],
+                **({"origin_addr": resolved_origin_addr} if resolved_origin_addr else {}),
             }, update_index=False)
 
             return self._send_bell_transaction(
@@ -1170,6 +1195,8 @@ class RemoteBridge:
                 kind=task_type,
                 tag=tag or self.cfg.tag_handoff,
                 force=force,
+                origin_addr=resolved_origin_addr,
+                auto_wake=resolved_auto_wake,
             )
 
     def _send_bell_transaction(
@@ -1180,6 +1207,8 @@ class RemoteBridge:
         kind: str,
         tag: str,
         force: bool,
+        origin_addr: str = "",
+        auto_wake: bool = True,
     ) -> dict[str, Any]:
         tid = manifest["task_id"]
         rev = manifest["rev"]
@@ -1318,6 +1347,8 @@ class RemoteBridge:
             "state": new_state,
             "receipt_status": rec.get("status"),
             "reason": res_reason,
+            "auto_wake": bool(auto_wake),
+            **({"origin_addr": origin_addr} if origin_addr else {}),
         })
         return {
             "ok": new_state == "belled",
@@ -1415,6 +1446,9 @@ class RemoteBridge:
                     "channel": row.get("channel", "drive"),
                     "state": "belled",
                     "imap_verified": True,
+                    "auto_wake": row.get("auto_wake") is True,
+                    **({"origin_addr": str(row.get("origin_addr") or "").strip()}
+                       if str(row.get("origin_addr") or "").strip() else {}),
                     "reason": "exact_message_id_verified_in_inbox",
                 })
         return res
@@ -1707,6 +1741,8 @@ def _build_cli() -> argparse.ArgumentParser:
     h.add_argument("--force", action="store_true")
     h.add_argument("--allow-sensitive", action="store_true")
     h.add_argument("--allow-oversize", action="store_true")
+    h.add_argument("--origin-addr", default="", help="Origin return address (e.g. porta|antigravity|<id> or codex|local|<id>)")
+    h.add_argument("--no-auto-wake", action="store_true", help="Disable automatic reverse wakeup on remote reply")
 
     v = sub.add_parser("verify", help="Verify exact Message-ID in IMAP to reconcile unknown sends")
     v.add_argument("--message-id", required=True)
@@ -1755,6 +1791,8 @@ def main(argv: Sequence[str] | None = None, *, bell: BellProvider | None = None)
             force=args.force,
             allow_sensitive=args.allow_sensitive,
             allow_oversize=args.allow_oversize,
+            origin_addr=args.origin_addr,
+            auto_wake=False if args.no_auto_wake else None,
         )
     elif args.cmd == "verify":
         out = bridge.verify(message_id=args.message_id, task_id=args.task_id, rev=args.rev)

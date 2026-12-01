@@ -66,9 +66,10 @@ draft → staged → ready_to_bell → belled (queued) → acked (consumed) → 
 
 ---
 
-## 五、离线测试与扩展
+## 五、反向唤醒与扩展
 
-本模块内置纯本地镜像存储、可注入的 `SyncVerifier`（默认 `WaitHintVerifier` 明确标 `verified_remote: false`，可替换为云盘 API 校验器）和可注入的 `BellProvider`，零网络、零宿主状态即可跑通全量测试：
+- **反向唤醒与 `_direct/` 主动弹卡**：派单时传入 `--origin-addr`（如 `codex|local|<threadId>` 或 `porta|antigravity|<convId>`；默认开启 `auto_wake`，可用 `--no-auto-wake` 关闭），配合 [云盘反向唤醒与三端主动弹卡](remote-doorbell.md)（`tools/remote_doorbell.py`）即可在远端写回 `outbox/` 后自动回叫原窗口或弹卡选窗。
+- 本模块内置纯本地镜像存储、可注入的 `SyncVerifier`（默认 `WaitHintVerifier` 明确标 `verified_remote: false`，可替换为云盘 API 校验器）和可注入的 `BellProvider`，零网络、零宿主状态即可跑通全量测试：
 
 ```bash
 python run_tests.py
