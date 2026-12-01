@@ -102,8 +102,18 @@ class TestContextPack(unittest.TestCase):
             "img.png",
         ]
         for bp in bad_paths:
-            with self.assertRaises(cp.SourceAdmissionError, msg=f"Should reject {bp}"):
+            with self.assertRaises(cp.SourceAdmissionError, msg=f"Should reject {bp}") as ctx:
                 cp.validate_source_path(self.src, bp)
+            # Diagnostics must NOT echo rejected absolute/secret paths verbatim!
+            self.assertNotIn("win.ini", str(ctx.exception))
+            self.assertNotIn("my_secret_notes.md", str(ctx.exception))
+
+        # Passing a forbidden directory name directly as source_root must also be rejected!
+        bad_root = self.base / "_state"
+        bad_root.mkdir(parents=True, exist_ok=True)
+        (bad_root / "notes.md").write_text("hello", encoding="utf-8")
+        with self.assertRaises(cp.SourceAdmissionError):
+            cp.validate_source_path(bad_root, "notes.md")
 
     def test_dual_view_blocks_obfuscated_secrets_phones_ids_without_leaking_values(self) -> None:
         # 1. Obfuscated fullwidth + zero-width OpenAI-like key in event title
@@ -159,13 +169,23 @@ class TestContextPack(unittest.TestCase):
             cp.build_pack(self._spec(), dry_run=True)
         self.assertNotIn(valid_id, str(ctx5.exception))
 
-        # 6. Sensitive semantic JSON field blocked
+        # 6. Sensitive semantic JSON field blocked WITHOUT leaking raw key name in diagnostics
         self._write_clean_sources()
+        secret_key = "api_key=leak_me_1234"
         self._w("projects.json", [
-            {"id": "p1", "name": "Demo", "stage": "ok", "next_step": "ok", "medical": "private record"},
+            {"id": "p1", "name": "Demo", "stage": "ok", "next_step": "ok", secret_key: "v", "medical": "private record"},
         ])
-        with self.assertRaises(cp.PolicyBlockError):
+        with self.assertRaises(cp.PolicyBlockError) as ctx6:
             cp.build_pack(self._spec(), dry_run=True)
+        self.assertNotIn("leak_me_1234", str(ctx6.exception))
+        self.assertNotIn("medical", str(ctx6.exception))
+
+        # 7. Obfuscated technical email (HTML entity) caught in normalized residual scan!
+        self._write_clean_sources()
+        self._w("framework.md", "Contact user&#64;example.org for details.\n")
+        with self.assertRaises(cp.PolicyBlockError) as ctx7:
+            cp.build_pack(self._spec(), dry_run=True)
+        self.assertTrue(any("TECH_EMAIL_RESIDUAL_OBFUSCATED" in f["rule_id"] for f in ctx7.exception.findings))
 
     def test_technical_redaction_and_window_boundaries_and_determinism(self) -> None:
         self._w(
@@ -226,6 +246,26 @@ class TestContextPack(unittest.TestCase):
         # Tampering with a published file is caught by validate_pack
         tamper_target = Path(first["version_dir"]) / "README.md"
         tamper_target.write_text("tampered!", encoding="utf-8")
+        with self.assertRaises(cp.ContextPackError):
+            cp.validate_pack(self.out)
+
+    def test_validate_rejects_mismatched_pack_id_and_version_dir_and_extra_keys(self) -> None:
+        v1 = cp.build_pack(self._spec(as_of="2026-12-01"), dry_run=False)
+        v2 = cp.build_pack(self._spec(as_of="2026-12-02"), dry_run=False)
+        self.assertNotEqual(v1["pack_id"], v2["pack_id"])
+
+        # Cross-wire v2 manifest pack_id with v1 version_dir -> MUST be rejected!
+        mpath = self.out / "manifest.json"
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        mdata["version_dir"] = f"versions/{v1['pack_id']}"
+        mpath.write_text(json.dumps(mdata, ensure_ascii=False, indent=2), encoding="utf-8")
+        with self.assertRaises(cp.ContextPackError):
+            cp.validate_pack(self.out)
+
+        # Restore version_dir, add unexpected extra key -> MUST be rejected!
+        mdata["version_dir"] = f"versions/{v2['pack_id']}"
+        mdata["extra_untrusted"] = "13800138000"
+        mpath.write_text(json.dumps(mdata, ensure_ascii=False, indent=2), encoding="utf-8")
         with self.assertRaises(cp.ContextPackError):
             cp.validate_pack(self.out)
 

@@ -123,7 +123,17 @@ _SENSITIVE_QUERY_KEYS = frozenset({
 })
 _CN_PHONE_RE = re.compile(r"(?<![0-9A-Za-z])(?:\+?86[ -]?)?1[3-9]\d(?:[ -]?\d){8}(?![0-9A-Za-z])")
 _CN_ID_CANDIDATE_RE = re.compile(r"(?<![0-9A-Za-z])(\d{17}[0-9Xx])(?![0-9A-Za-z])")
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_MANIFEST_ALLOWED_KEYS = frozenset({
+    "schema_version",
+    "pack_id",
+    "policy_version",
+    "as_of",
+    "version_dir",
+    "files",
+})
+_MANIFEST_FILE_ENTRY_KEYS = frozenset({"rel_path", "bytes", "sha256"})
+_MANIFEST_SHA256_PATH_RE = re.compile(r"^files\[\d+\]\.sha256$")
+_PACK_ID_RE = re.compile(r"^\d{8}-[0-9a-f]{10}$")
 _SENSITIVE_SEMANTIC_KEYS = frozenset({
     "medical", "health", "diagnosis", "financial", "bank_account", "id_card",
     "home_address", "family", "student_id", "personal_account",
@@ -304,19 +314,56 @@ def redact_technical_fields(text: str) -> tuple[str, int]:
     return out, hits
 
 
+def _scan_technical_residuals(text: str, *, source_ref: str, field_name: str) -> list[dict[str, Any]]:
+    """Detect residual technical identifiers (emails, local IPs, local paths) in raw or normalized view."""
+    findings: list[dict[str, Any]] = []
+    raw = text or ""
+    norm = normalize_for_scan(raw)
+
+    def _cnt_paths(s: str) -> int:
+        return (
+            len(_FILE_URI_RE.findall(s))
+            + len(_UNC_PATH_RE.findall(s))
+            + len(_WIN_PATH_RE.findall(s))
+            + len(_TILDE_PATH_RE.findall(s))
+            + len(_POSIX_HOME_RE.findall(s))
+        )
+
+    def _cnt_ips(s: str) -> int:
+        c = len(_LOCALHOST_RE.findall(s))
+        for m in _IPV4_PORT_RE.finditer(s):
+            try:
+                ipaddress.IPv4Address(m.group(1))
+                c += 1
+            except ValueError:
+                pass
+        return c
+
+    def _rec(rule_id: str, r_cnt: int, n_cnt: int) -> None:
+        if r_cnt > 0:
+            findings.append({"rule_id": rule_id, "source_ref": source_ref, "field": field_name, "count": r_cnt})
+        elif n_cnt > 0:
+            findings.append({"rule_id": f"{rule_id}_OBFUSCATED", "source_ref": source_ref, "field": field_name, "count": n_cnt})
+
+    _rec("TECH_EMAIL_RESIDUAL", len(_EMAIL_RE.findall(raw)), len(_EMAIL_RE.findall(norm)))
+    _rec("TECH_ADDR_RESIDUAL", _cnt_ips(raw), _cnt_ips(norm))
+    _rec("TECH_PATH_RESIDUAL", _cnt_paths(raw), _cnt_paths(norm))
+    return findings
+
+
 def sanitize_text(
     text: str,
     *,
     source_ref: str,
     field_name: str,
 ) -> tuple[str, int]:
-    """Run hard-block dual-view scan first; if clean, redact technical identifiers."""
+    """Run hard-block dual-view scan first; redact technical IDs; block any obfuscated residual."""
     findings = scan_hard_rules(text, source_ref=source_ref, field_name=field_name)
     if findings:
         raise PolicyBlockError(findings)
     cleaned, redactions = redact_technical_fields(text)
-    # Re-scan after redaction to guarantee zero residual hard violations (e.g., obfuscated emails)
     post = scan_hard_rules(cleaned, source_ref=source_ref, field_name=f"{field_name}:post")
+    post.extend(_scan_technical_residuals(cleaned, source_ref=source_ref, field_name=f"{field_name}:post"))
     if post:
         raise PolicyBlockError(post)
     return cleaned, redactions
@@ -333,59 +380,76 @@ def _is_junction(path: Path) -> bool:
 
 
 def validate_source_path(source_root: Path, rel_path: str) -> Path:
-    """Default-deny source admission gate for a single relative file path."""
+    """Default-deny source admission gate for a single relative file path.
+
+    Never echoes rejected paths verbatim in error messages so local absolute paths or
+    secret filenames cannot leak into logs/diagnostics.
+    """
     raw = (rel_path or "").strip()
     if not raw:
-        raise SourceAdmissionError("来源路径不能为空")
+        raise SourceAdmissionError("来源路径拒绝：EMPTY_PATH")
     if any(ch in raw for ch in ("*", "?", "[", "]")):
-        raise SourceAdmissionError(f"禁用通配符来源路径：{raw}")
+        raise SourceAdmissionError("来源路径拒绝：WILDCARD_FORBIDDEN")
     if raw.startswith(("/", "\\")) or raw.startswith(("\\\\", "//")):
-        raise SourceAdmissionError(f"禁止绝对路径或 UNC/设备路径：{raw}")
+        raise SourceAdmissionError("来源路径拒绝：ABSOLUTE_OR_UNC_FORBIDDEN")
     if ":" in raw:
-        raise SourceAdmissionError(f"禁止盘符或协议路径：{raw}")
+        raise SourceAdmissionError("来源路径拒绝：DRIVE_OR_SCHEME_FORBIDDEN")
 
     parts = [p for p in raw.replace("\\", "/").split("/") if p]
     if not parts or any(p in (".", "..") for p in parts):
-        raise SourceAdmissionError(f"禁止相对跳转路径：{raw}")
+        raise SourceAdmissionError("来源路径拒绝：TRAVERSAL_FORBIDDEN")
     for part in parts[:-1]:
         if part.lower() in FORBIDDEN_PATH_PARTS:
-            raise SourceAdmissionError(f"命中禁止目录白名单闸：{raw}")
+            raise SourceAdmissionError("来源路径拒绝：FORBIDDEN_DIR")
 
     filename_lower = parts[-1].lower()
     import fnmatch
     for pat in FORBIDDEN_FILE_PATTERNS:
         if fnmatch.fnmatch(filename_lower, pat):
-            raise SourceAdmissionError(f"命中禁止敏感文件名闸：{raw}")
+            raise SourceAdmissionError("来源路径拒绝：FORBIDDEN_FILENAME")
 
-    root_resolved = source_root.expanduser().resolve()
+    root_raw = Path(source_root).expanduser()
+    if root_raw.is_symlink() or _is_junction(root_raw):
+        raise SourceAdmissionError("来源根目录拒绝：ROOT_SYMLINK_FORBIDDEN")
+    root_resolved = root_raw.resolve()
+    if any(part.lower() in FORBIDDEN_PATH_PARTS for part in root_resolved.parts):
+        raise SourceAdmissionError("来源根目录拒绝：FORBIDDEN_SOURCE_ROOT")
+
     cur = root_resolved
     for part in parts:
         cur = cur / part
         if cur.is_symlink() or _is_junction(cur):
-            raise SourceAdmissionError(f"禁止符号链接或目录联接点：{raw}")
+            raise SourceAdmissionError("来源路径拒绝：SYMLINK_OR_JUNCTION_FORBIDDEN")
 
     if not cur.exists():
-        raise SourceAdmissionError(f"来源文件不存在：{raw}")
+        raise SourceAdmissionError("来源路径拒绝：FILE_NOT_FOUND")
     if cur.is_dir():
-        raise SourceAdmissionError(f"禁止整目录作为来源，必须显式列出具体文件：{raw}")
+        raise SourceAdmissionError("来源路径拒绝：DIRECTORY_FORBIDDEN")
     if cur.suffix.lower() not in ALLOWED_SOURCE_EXTS:
-        raise SourceAdmissionError(f"仅允许 .md / .json 文本来源，已拒绝：{raw}")
+        raise SourceAdmissionError("来源路径拒绝：UNSUPPORTED_EXTENSION")
 
     resolved = cur.resolve()
     try:
         resolved.relative_to(root_resolved)
     except ValueError as exc:
-        raise SourceAdmissionError(f"来源路径逃逸出根目录：{raw}") from exc
+        raise SourceAdmissionError("来源路径拒绝：ROOT_ESCAPE_FORBIDDEN") from exc
 
-    # Verify strict UTF-8 & no NUL bytes
     raw_bytes = resolved.read_bytes()
     if b"\x00" in raw_bytes:
-        raise SourceAdmissionError(f"来源文件包含 NUL 字节，疑似二进制：{raw}")
+        raise SourceAdmissionError("来源路径拒绝：BINARY_NUL_DETECTED")
     try:
         raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
-        raise SourceAdmissionError(f"来源文件不是合法 UTF-8：{raw}") from exc
+        raise SourceAdmissionError("来源路径拒绝：INVALID_UTF8") from exc
     return resolved
+
+
+_SAFE_SCHEMA_KEYS = frozenset({
+    "id", "name", "stage", "priority", "updated_date", "next_step",
+    "date", "title", "conclusion", "summary", "status",
+    "schema_version", "pack_id", "policy_version", "as_of", "version_dir",
+    "files", "rel_path", "bytes", "sha256",
+})
 
 
 def _scan_object_recursively(
@@ -393,14 +457,15 @@ def _scan_object_recursively(
     *,
     source_ref: str,
     prefix: str = "",
-    exempt_sha256_fields: frozenset[str] = frozenset(),
+    exempt_sha256_path_re: re.Pattern[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Scan every key and string value of a parsed JSON object before field extraction."""
+    """Scan every key and string value of a parsed JSON object without leaking raw key names."""
     findings: list[dict[str, Any]] = []
     if isinstance(obj, dict):
-        for k, v in obj.items():
+        for idx, (k, v) in enumerate(obj.items()):
             k_str = str(k)
-            field_path = f"{prefix}.{k_str}" if prefix else k_str
+            safe_key = k_str if k_str in _SAFE_SCHEMA_KEYS else f"key#{idx}"
+            field_path = f"{prefix}.{safe_key}" if prefix else safe_key
             if k_str.lower() in _SENSITIVE_SEMANTIC_KEYS:
                 findings.append({
                     "rule_id": "PII_SENSITIVE_FIELD",
@@ -409,14 +474,19 @@ def _scan_object_recursively(
                     "count": 1,
                 })
             findings.extend(scan_hard_rules(k_str, source_ref=source_ref, field_name=f"{field_path}:key"))
-            if k_str in exempt_sha256_fields and isinstance(v, str) and _SHA256_HEX_RE.fullmatch(v):
+            if (
+                exempt_sha256_path_re is not None
+                and exempt_sha256_path_re.fullmatch(field_path)
+                and isinstance(v, str)
+                and re.fullmatch(r"[0-9a-f]{64}", v)
+            ):
                 continue
             findings.extend(
                 _scan_object_recursively(
                     v,
                     source_ref=source_ref,
                     prefix=field_path,
-                    exempt_sha256_fields=exempt_sha256_fields,
+                    exempt_sha256_path_re=exempt_sha256_path_re,
                 )
             )
     elif isinstance(obj, list):
@@ -426,7 +496,7 @@ def _scan_object_recursively(
                     item,
                     source_ref=source_ref,
                     prefix=f"{prefix}[{idx}]",
-                    exempt_sha256_fields=exempt_sha256_fields,
+                    exempt_sha256_path_re=exempt_sha256_path_re,
                 )
             )
     elif isinstance(obj, str):
@@ -701,10 +771,11 @@ def _render_pack(spec: ContextPackSpec) -> tuple[dict[str, str], dict[str, Any]]
         "recent.md": recent_text,
     }
 
-    # Final scan + per-file byte budget verification on all 5 rendered files.
+    # Final scan (hard rules + technical residual check) + per-file byte budget verification.
     for fname in ALLOWED_CONTENT_FILES:
         text = files_map[fname]
         findings = scan_hard_rules(text, source_ref=f"rendered:{fname}", field_name="final")
+        findings.extend(_scan_technical_residuals(text, source_ref=f"rendered:{fname}", field_name="final"))
         if findings:
             raise PolicyBlockError(findings)
         size = _utf8_len(text)
@@ -741,7 +812,7 @@ def _render_pack(spec: ContextPackSpec) -> tuple[dict[str, str], dict[str, Any]]
     manifest_findings = _scan_object_recursively(
         manifest,
         source_ref="rendered:manifest.json",
-        exempt_sha256_fields=frozenset({"sha256"}),
+        exempt_sha256_path_re=_MANIFEST_SHA256_PATH_RE,
     )
     if manifest_findings:
         raise PolicyBlockError(manifest_findings)
@@ -844,18 +915,32 @@ def validate_pack(
     file_budgets: dict[str, int] | None = None,
     total_budget: int = DEFAULT_TOTAL_BUDGET,
 ) -> dict[str, Any]:
-    """Validate an already-published context pack on disk (manifest, files, digests, budgets, scan)."""
+    """Validate an already-published context pack on disk (schema, version binding, digests, scan)."""
     out_root = Path(output_root).expanduser().resolve()
     manifest_path = out_root / "manifest.json"
     if not manifest_path.is_file():
-        raise ContextPackError(f"找不到根 manifest.json：{manifest_path}")
+        raise ContextPackError("找不到根 manifest.json")
 
     manifest_raw = manifest_path.read_text(encoding="utf-8")
     manifest = json.loads(manifest_raw)
+    if not isinstance(manifest, dict):
+        raise ContextPackError("manifest.json 顶层必须为 JSON 对象")
+    if set(manifest.keys()) != _MANIFEST_ALLOWED_KEYS:
+        raise ContextPackError("manifest.json 字段集合不符合固定 schema")
+    if manifest.get("schema_version") != SCHEMA_VERSION:
+        raise ContextPackError("manifest.json schema_version 不受支持")
+
+    pack_id = str(manifest.get("pack_id") or "")
+    if not _PACK_ID_RE.fullmatch(pack_id):
+        raise ContextPackError("manifest.json pack_id 格式非法")
+    expected_vdir = f"versions/{pack_id}"
+    if str(manifest.get("version_dir") or "") != expected_vdir:
+        raise ContextPackError("manifest.json pack_id 与 version_dir 绑定不一致")
+
     manifest_findings = _scan_object_recursively(
         manifest,
         source_ref="validate:manifest.json",
-        exempt_sha256_fields=frozenset({"sha256"}),
+        exempt_sha256_path_re=_MANIFEST_SHA256_PATH_RE,
     )
     if manifest_findings:
         raise PolicyBlockError(manifest_findings)
@@ -864,22 +949,36 @@ def validate_pack(
     if file_budgets:
         budgets.update(file_budgets)
 
-    ver_dir = out_root / str(manifest.get("version_dir") or f"versions/{manifest.get('pack_id', '')}")
+    versions_root = (out_root / "versions").resolve()
+    ver_dir = (out_root / expected_vdir).resolve()
+    try:
+        ver_dir.relative_to(versions_root)
+    except ValueError as exc:
+        raise ContextPackError("version_dir 逃逸出版本目录根") from exc
     if not ver_dir.is_dir():
-        raise ContextPackError(f"版本目录不存在：{ver_dir}")
+        raise ContextPackError("版本目录不存在")
 
-    entries = manifest.get("files") or []
+    entries = manifest.get("files")
+    if not isinstance(entries, list) or len(entries) != len(ALLOWED_CONTENT_FILES):
+        raise ContextPackError("manifest.json files 条目数必须严格等于 5")
+
     seen_names: list[str] = []
     total = _utf8_len(manifest_raw)
     if total > budgets["manifest.json"]:
         raise BudgetExceededError(f"manifest.json 超出字节上限（{total} > {budgets['manifest.json']}）")
 
     for entry in entries:
+        if not isinstance(entry, dict) or set(entry.keys()) != _MANIFEST_FILE_ENTRY_KEYS:
+            raise ContextPackError("manifest.json 文件条目结构非法")
         rel = str(entry.get("rel_path") or "")
-        if rel not in ALLOWED_CONTENT_FILES:
-            raise ContextPackError(f"manifest 包含未授权文件名：{rel}")
+        if rel not in ALLOWED_CONTENT_FILES or rel in seen_names:
+            raise ContextPackError("manifest 包含未授权或重复文件名")
         seen_names.append(rel)
-        fp = ver_dir / rel
+        fp = (ver_dir / rel).resolve()
+        try:
+            fp.relative_to(ver_dir)
+        except ValueError as exc:
+            raise ContextPackError("文件路径逃逸出版本目录") from exc
         if not fp.is_file():
             raise ContextPackError(f"版本目录缺失文件：{rel}")
         raw_bytes = fp.read_bytes()
@@ -891,18 +990,19 @@ def validate_pack(
             raise BudgetExceededError(f"{rel} 超出字节上限（{len(raw_bytes)} > {budgets[rel]}）")
         text = raw_bytes.decode("utf-8")
         findings = scan_hard_rules(text, source_ref=f"validate:{rel}", field_name="body")
+        findings.extend(_scan_technical_residuals(text, source_ref=f"validate:{rel}", field_name="body"))
         if findings:
             raise PolicyBlockError(findings)
         total += len(raw_bytes)
 
     if set(seen_names) != set(ALLOWED_CONTENT_FILES):
-        raise ContextPackError(f"文件集合不完整：{seen_names}")
+        raise ContextPackError("文件集合不完整")
     if total > total_budget:
         raise BudgetExceededError(f"知识包总字节超限（{total} > {total_budget}）")
 
     return {
         "ok": True,
-        "pack_id": manifest.get("pack_id"),
+        "pack_id": pack_id,
         "as_of": manifest.get("as_of"),
         "file_count": len(seen_names),
         "total_bytes": total,
