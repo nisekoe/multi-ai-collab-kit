@@ -269,6 +269,58 @@ class TestContextPack(unittest.TestCase):
         with self.assertRaises(cp.ContextPackError):
             cp.validate_pack(self.out)
 
+    def _make_dir_link(self, link_path: Path, target_path: Path) -> bool:
+        import os as _os
+        import subprocess as _sp
+        if sys.platform == "win32":
+            rc = _sp.run(
+                ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+                capture_output=True,
+                text=True,
+            ).returncode
+            return rc == 0
+        try:
+            _os.symlink(target_path, link_path, target_is_directory=True)
+            return True
+        except OSError:
+            return False
+
+    def test_validate_and_cli_config_reject_directory_links(self) -> None:
+        # 1. validate_pack must reject `versions` directory link pointing to another pack
+        other_out = self.base / "Other-Brain"
+        built = cp.build_pack(self._spec(output_root=other_out), dry_run=False)
+        linked_out = self.base / "Linked-Brain"
+        linked_out.mkdir(parents=True, exist_ok=True)
+        (linked_out / "manifest.json").write_bytes((other_out / "manifest.json").read_bytes())
+        if self._make_dir_link(linked_out / "versions", other_out / "versions"):
+            with self.assertRaises(cp.ContextPackError):
+                cp.validate_pack(linked_out)
+
+        # 2. CLI config with relative source_root pointing to a directory link must be rejected!
+        link_src = self.base / "src_link"
+        if self._make_dir_link(link_src, self.src):
+            cfg_path = self.base / "linked_cfg.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "source_root": "./src_link",
+                    "output_root": str(self.base / "Out-Never-Created"),
+                    "as_of": "2026-12-01",
+                    "sources": {
+                        "readme": "readme.md",
+                        "framework": "framework.md",
+                        "skills": "skills.md",
+                        "projects": "projects.json",
+                        "milestones": "milestones.json",
+                        "events": "events.json",
+                        "recent": "recent.json",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            spec = cp.ContextPackSpec.from_file(cfg_path)
+            with self.assertRaises(cp.SourceAdmissionError):
+                cp.build_pack(spec, dry_run=True)
+
     def test_milestone_cap_and_total_byte_budget_enforced(self) -> None:
         # 20 milestones -> capped at 15
         many_ms = [

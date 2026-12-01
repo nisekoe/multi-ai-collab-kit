@@ -409,6 +409,15 @@ def validate_source_path(source_root: Path, rel_path: str) -> Path:
             raise SourceAdmissionError("来源路径拒绝：FORBIDDEN_FILENAME")
 
     root_raw = Path(source_root).expanduser()
+    # Walk every component of source_root BEFORE resolving so symlinks/junctions anywhere in
+    # source_root (including relative paths loaded from config) are rejected!
+    check_parts = list(root_raw.parts)
+    if check_parts:
+        cur_root = Path(check_parts[0])
+        for part in check_parts[1:]:
+            cur_root = cur_root / part
+            if cur_root.is_symlink() or _is_junction(cur_root):
+                raise SourceAdmissionError("来源根目录拒绝：ROOT_SYMLINK_FORBIDDEN")
     if root_raw.is_symlink() or _is_junction(root_raw):
         raise SourceAdmissionError("来源根目录拒绝：ROOT_SYMLINK_FORBIDDEN")
     root_resolved = root_raw.resolve()
@@ -560,18 +569,19 @@ class ContextPackSpec:
         raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         base = Path(path).resolve().parent
 
-        def _p(key: str, default: str) -> Path:
+        def _p(key: str, default: str, *, resolve_path: bool = True) -> Path:
             val = raw.get(key) or default
             p = Path(str(val)).expanduser()
-            return p if p.is_absolute() else (base / p).resolve()
+            joined = p if p.is_absolute() else Path(os.path.normpath(str(base / p)))
+            return joined.resolve() if resolve_path else joined
 
         budgets = dict(DEFAULT_FILE_BUDGETS)
         for k, v in (raw.get("file_budgets") or {}).items():
             budgets[str(k)] = int(v)
 
         return cls(
-            source_root=_p("source_root", "./sources"),
-            output_root=_p("output_root", "./AI-Brain"),
+            source_root=_p("source_root", "./sources", resolve_path=False),
+            output_root=_p("output_root", "./AI-Brain", resolve_path=False),
             as_of=as_of_override or str(raw.get("as_of") or date.today().isoformat()),
             policy_version=str(raw.get("policy_version") or "1.0"),
             sources={str(k): str(v) for k, v in (raw.get("sources") or {}).items()},
@@ -916,8 +926,13 @@ def validate_pack(
     total_budget: int = DEFAULT_TOTAL_BUDGET,
 ) -> dict[str, Any]:
     """Validate an already-published context pack on disk (schema, version binding, digests, scan)."""
-    out_root = Path(output_root).expanduser().resolve()
+    out_raw = Path(output_root).expanduser()
+    if out_raw.is_symlink() or _is_junction(out_raw):
+        raise ContextPackError("输出根目录禁止符号链接或联接点")
+    out_root = out_raw.resolve()
     manifest_path = out_root / "manifest.json"
+    if manifest_path.is_symlink() or _is_junction(manifest_path):
+        raise ContextPackError("根 manifest.json 禁止符号链接")
     if not manifest_path.is_file():
         raise ContextPackError("找不到根 manifest.json")
 
@@ -949,10 +964,22 @@ def validate_pack(
     if file_budgets:
         budgets.update(file_budgets)
 
-    versions_root = (out_root / "versions").resolve()
-    ver_dir = (out_root / expected_vdir).resolve()
+    versions_raw = out_root / "versions"
+    if versions_raw.is_symlink() or _is_junction(versions_raw):
+        raise ContextPackError("versions 目录禁止符号链接或联接点")
+    versions_root = versions_raw.resolve()
+    try:
+        versions_root.relative_to(out_root)
+    except ValueError as exc:
+        raise ContextPackError("versions 物理路径逃逸出包根") from exc
+
+    ver_raw = versions_raw / pack_id
+    if ver_raw.is_symlink() or _is_junction(ver_raw):
+        raise ContextPackError("版本目录禁止符号链接或联接点")
+    ver_dir = ver_raw.resolve()
     try:
         ver_dir.relative_to(versions_root)
+        ver_dir.relative_to(out_root)
     except ValueError as exc:
         raise ContextPackError("version_dir 逃逸出版本目录根") from exc
     if not ver_dir.is_dir():
@@ -974,9 +1001,13 @@ def validate_pack(
         if rel not in ALLOWED_CONTENT_FILES or rel in seen_names:
             raise ContextPackError("manifest 包含未授权或重复文件名")
         seen_names.append(rel)
-        fp = (ver_dir / rel).resolve()
+        fp_raw = ver_raw / rel
+        if fp_raw.is_symlink() or _is_junction(fp_raw):
+            raise ContextPackError(f"版本文件禁止符号链接：{rel}")
+        fp = fp_raw.resolve()
         try:
             fp.relative_to(ver_dir)
+            fp.relative_to(out_root)
         except ValueError as exc:
             raise ContextPackError("文件路径逃逸出版本目录") from exc
         if not fp.is_file():
