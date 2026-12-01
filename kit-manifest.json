@@ -2,13 +2,13 @@
   "kit": "multi-ai-collab-kit",
   "version": "0.9.0",
   "channel": "stable",
-  "releasedAt": "2026-12-01",
+  "releasedAt": "2026-12-02",
   "minDsh": "0.4.0",
   "assets": [
     {
       "name": "kit-0.9.0.zip",
-      "sha256": "d814d5ea161daac677a0719d7b4d86bb322e7440d1a71c34eb5d56a95edc979b",
-      "size": 331009
+      "sha256": "2b818b182d8aacf629850b9da11ed5b0e90a55c54da320686a3602bec64c90be",
+      "size": 336500
     }
   ],
   "plugins": [],

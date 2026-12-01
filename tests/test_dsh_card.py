@@ -251,8 +251,8 @@ class DshCardAndProxyTest(unittest.TestCase):
                 "- id: agent-default-model\n"
                 "  name: \"@deepseek-ai/dsh-agent-default-model\"\n"
                 "  config:\n"
-                "    provider: qianwen-token-plan\n"
-                "    model: deepseek-v4.1-flash-1017\n",
+                "    provider: demo-provider\n"
+                "    model: demo-model-v1\n",
                 encoding="utf-8",
             )
             ws_json = root / "storages" / "workspace.json"
@@ -263,8 +263,8 @@ class DshCardAndProxyTest(unittest.TestCase):
                     "tables": {
                         "workspaces": {
                             "9c105b3e-uuid": {
-                                "path": r"C:\Users\nisekoe\Documents\deepseek-harness\default-workspace",
-                                "title": "莫莫宁宁",
+                                "path": r"C:\Users\demo\Documents\deepseek-harness\default-workspace",
+                                "title": "示例工作区",
                             }
                         }
                     },
@@ -273,12 +273,12 @@ class DshCardAndProxyTest(unittest.TestCase):
             )
             opt = dsh_draft.build_new_session_option(
                 {"session_cwd": "default-workspace", "runtime_config": str(cfg)},
-                [{"cwd": r"C:\Users\nisekoe\Documents\deepseek-harness\default-workspace"}],
+                [{"cwd": r"C:\Users\demo\Documents\deepseek-harness\default-workspace"}],
             )
             self.assertEqual(opt.get("workspace_id"), "9c105b3e-uuid")
             self.assertNotIn("cwd", opt)
-            self.assertIn("工作区：莫莫宁宁", opt["description"])
-            self.assertIn("当前默认模型：qianwen-token-plan/deepseek-v4.1-flash-1017", opt["description"])
+            self.assertIn("工作区：示例工作区", opt["description"])
+            self.assertIn("当前默认模型：demo-provider/demo-model-v1", opt["description"])
 
             opt_explicit_ws = dsh_draft.build_new_session_option(
                 {"workspace_id": "ws-uuid-123", "session_cwd": "default-workspace"},
