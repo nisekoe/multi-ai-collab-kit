@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "channel": "stable",
   "releasedAt": "2026-12-01",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-0.8.2.zip",
-      "sha256": "ab8433dcf18b1ae40d883ea8a4bff642190db5f51291fb89465844d66c10353b",
-      "size": 258939
+      "name": "kit-0.9.0.zip",
+      "sha256": "d814d5ea161daac677a0719d7b4d86bb322e7440d1a71c34eb5d56a95edc979b",
+      "size": 331009
     }
   ],
   "plugins": [],
-  "notes": "Porta 选窗卡片新建窗口、空窗首投默认模型解析与错误步防假绿（退出码 8/9）"
+  "notes": "新增异步远端 AI 桥接（Storage+Doorbell）、确定性只读知识包与云盘反向唤醒/三端主动弹卡监听"
 }

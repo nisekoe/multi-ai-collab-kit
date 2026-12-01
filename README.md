@@ -46,6 +46,10 @@ python tools/channel_params.py
    - `receipt_tri.py` 将投递结果严格区分为 `refused`、`queued`、`consumed`、`unknown`，只有正文进入目标会话的证据才算送达，不把“退出码 0”冒充送达。
 5. **确定性安装与规则校验**
    - `paths.py` 提供零硬编码寻根与库外凭据隔离（`secrets_dir`）；`init_rules.py` 幂等同步 `rules/core.md` 并支持 `--check` 防漂移校验。
+6. **异步远端 AI 桥接、只读知识包与反向弹卡唤醒（v0.9.0 新增）**
+   - `remote_bridge.py` + `smtp_bell.py`：面向无法直连本机端口的云端/网页端 AI，提供云盘任务包（`AI-Handoff`）＋极短邮件门铃＋WAL/IMAP 核验＋`collect` 归档闭环，详见 [异步远端 AI 桥接](docs/remote-bridge.md)。
+   - `context_pack.py`：面向云端 AI 的确定性只读知识包生成器，内置双视图隐私脱敏扫描与不可变版本发布，详见 [只读知识包](docs/context-pack.md)。
+   - `remote_doorbell.py`：监听 `outbox/` 回件精准回叫原发起窗，并在 `_direct/` 无地址主动来件时弹出三端分组选窗卡片，详见 [云盘反向唤醒与三端主动弹卡](docs/remote-doorbell.md)。
 
 ---
 
@@ -61,10 +65,12 @@ python tools/channel_params.py
 | `tools/porta_adapter.py` | Antigravity Porta 桥接适配器 |
 | `tools/reach_dsh.py` / `tools/channel_params.py` / `tools/session_identity.py` / `tools/delivery_receipt.py` | DSH 桥接腿、通道参数唯一解析、会话身份判别与回执 |
 | `tools/msg_envelope.py` / `tools/origin_envelope.py` / `tools/receipt_tri.py` | 消息去重信封、ORIGIN 信任头与四态回执 |
+| `tools/remote_bridge.py` / `tools/smtp_bell.py` / `tools/remote_doorbell.py` | 异步远端 AI 桥接（Task Bundle + SMTP/IMAP 门铃）与反向唤醒/主动弹卡监听 |
+| `tools/context_pack.py` | 确定性只读知识包生成与双视图脱敏校验 |
 | `tools/make_release.py` | 维护者按 Git 跟踪清单打 ZIP 包并生成 SHA-256 清单 |
 | `plugins/dsh-plugin-harbor/` | DSH 宿主端港湾插件（Node.js，活会话枚举、归档闸与队列投递） |
-| `templates/` | 最小通用模板（`AGENTS.md`、`通道.json`、`cordis.patch.yml`、`.archive-root.json`） |
-| `docs/` | 接入与机制文档（卡片服务、Codex 投递、投递闸覆盖、规则安装、节流、打包发布） |
+| `templates/` | 最小通用模板（`AGENTS.md`、`通道.json`、`cordis.patch.yml`、`.archive-root.json`、`remote-bridge.example.json`、`context-pack.example.json`） |
+| `docs/` | 接入与机制文档（卡片服务、Codex 投递、投递闸覆盖、远端桥接、只读知识包、反向门铃、规则安装、节流、打包发布） |
 | `tests/` / `run_tests.py` | 离线隔离单元测试套件（一条命令跑全量） |
 | `SETUP.md` / `GOVERNANCE.md` / `SANITIZATION.md` | 环境接入指南、协作边界说明与脱敏说明 |
 

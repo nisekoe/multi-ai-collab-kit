@@ -1,5 +1,16 @@
 # 变更记录
 
+## 0.9.0（2026-12-01）
+
+- **异步远端 AI 桥接（Storage + Doorbell）**：
+  - 新增 `tools/remote_bridge.py`、`tools/smtp_bell.py`、`templates/remote-bridge.example.json` 与 `docs/remote-bridge.md`：实现“存储层（同步云盘/本地镜像 Task Bundle + 不可变 `rN` 修订）与门铃信号层（极短 SMTP/IMAP 邮件触发）”分离。
+  - 内置跨进程 `file_lock`（带存活 PID 核查）、`send_intents.jsonl` 预写 WAL（先落确定性 `Message-ID` 再进 SMTP `DATA`）、Pre-DATA vs Post-DATA 不重发安全闸、精确 `HEADER Message-ID` IMAP 回查（严格绑定目标修订未决意图）、敏感文件黑名单、路径脱敏、自动跳过 `.gdoc` 等云端指针文件的 `collect` 验收归档，以及 `--origin-addr` / `--no-auto-wake` 本机回程绑定（绝不写入邮件或云端简报）。
+- **确定性只读知识包（`context_pack.py`）**：
+  - 新增 `tools/context_pack.py`、`templates/context-pack.example.json` 与 `docs/context-pack.md`：支持双视图归一化隐私扫描（NFKC + 剥离零宽控制符 + URL/HTML 解码，覆盖技术残余与混淆邮箱/IP/路径）、单条历史记录降级跳过与整包硬拦截、严格大小预算与不可变 `versions/<pack_id>/` + `manifest.json`（`sha256`）原子发布，以及符号链接/联接点逃逸校验。
+- **云盘反向唤醒与三端主动弹卡（`remote_doorbell.py`）**：
+  - 新增 `tools/remote_doorbell.py` 与 `docs/remote-doorbell.md`：监听 `outbox/` 纯文本 `.md` 回件，严格按 `(task_id, rev, trace_id)` 三元组与 `auto_wake` 契约精准回叫原窗口（支持 Porta / Codex / DSH 三端）；`_direct/` 远端主动来件不绕过人自动唤醒，自动弹出三端分组选窗卡片并支持 `reply_mode: none | doorbell` 约定、8 秒安静窗＋只读快照隔离（绝不注入云端正文）及 WAL 崩溃防重投。
+- **测试补齐**：新增 `tests/test_remote_bridge.py`、`tests/test_context_pack.py` 与 `tests/test_remote_doorbell.py`，全量 `run_tests.py`（106 项 unittest ＋ 8 组独立脚本）全部通过。
+
 ## 0.8.2（2026-12-01）
 
 - **Porta 选窗卡片「新建窗口」与冷启动超时加固**：
