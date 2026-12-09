@@ -1,5 +1,20 @@
 # 变更记录
 
+## 0.11.0（2026-12-10）
+
+- **插入式对话三端语义适配**：
+  - DSH 侧：`tools/reach_dsh.py` 保持默认 `--mode steer`，港湾插件 `plugins/dsh-plugin-harbor/lib/index.js` 透传 `steer` 且仅对 `!checked.live` 冷会话触发 `resolveAgent()` 唤醒。
+  - Codex 侧：`tools/reach_gpt.py` 将默认模式由 `sync` 切换为 `queue`（非阻塞追加＋`codex://threads/<id>` 唤醒现存活桌面端，新增 `--no-wake` 开关；`--mode sync` 留作阻塞兜底），文档如实说明 Codex 无运行中中途插话接口的结构性约束。
+  - Antigravity 侧：明确并维持 `IDLE` 起回合、`RUNNING` 忙态拒收（退出码 `7`）的平台语义，同步补充至 `docs/gate-coverage.md`。
+- **GPT / Codex 正统直投路线升主路（原前台草稿退作备用）**：
+  - 新增 `tools/codex_direct.py`：基于官方 `codex app-server --listen stdio://` JSON-RPC 一键新建持久对话、投递首条并校验 rollout 原文＋非空回复双证，随后在桌面端激活并日志确证同一会话 ID；内置 `_state/codex_direct/dispatch.sqlite3` 原子占位防重投账本（固定 `attemptId`，遇 `attempt_mismatch` 同步失效占位库行并剥离 `threadId` 防止误报成功）。
+  - 升级 `tools/codex_draft.py`：内置 Windows 受限令牌降权能力（`CreateRestrictedToken` + 补齐当前用户默认 DACL + 显式 Medium 完整性 `S-1-16-8192`），支持关闭 UAC / 管理员终端环境下稳定拉起 `codex_direct` worker 与 MSIX 桌面端；并补齐 `_win_error()` 定义。
+  - 升级 `tools/send_codex.py`：`--new` 与 `--ask` 点选「新建窗口并直投首条」默认走 `codex_direct.send_once()`；仅在创建请求发出前的环境失败（`code == 2` 且 `creationStarted == False`）时回退 `codex_draft.request_draft()` 前台草稿，越过创建边界绝不回退。
+  - 同步改写 `docs/codex-delivery.md`、`docs/card-service.md` 与 `README.md` 主备路线说明。
+- **Antigravity 纯 Python 直连原生指纹与并发探活修复**：
+  - `tools/antigravity_direct.py`：`LSInstance` 记录 `lsVersion`，`post_message` 动态使用原生 `ideName=antigravity / ideVersion=lsVersion / extensionVersion=lsVersion` 客户端指纹，移除自定义客户端标识；`discover_ls` 升级为 `ThreadPoolExecutor` 并发限时探活（`probe_timeout=0.45s`）＋连接拒绝短路，防止残留僵尸 `ls_*.json` 拖慢发现。
+- **离线测试补齐**：新增 `tests/test_codex_direct.py`（覆盖占位/重放/同号异文、`attempt_mismatch` 失效占位库行、受保护目录与 dry-run、rollout 双证与 `_wake_thread`），更新 `tests/test_codex_draft.py`、`tests/test_delivery_entry.py` 与 `tests/test_antigravity_direct.py`。
+
 ## 0.10.0（2026-12-09）
 
 - **Antigravity 纯 Python 标准库直连架构（替代第三方 Porta 常驻代理）**：

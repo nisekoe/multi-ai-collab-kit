@@ -77,6 +77,7 @@ class DeliveryEntryTest(unittest.TestCase):
         stack.enter_context(mock.patch.object(reach_gpt, "REG", str(root / "absent-registry.json")))
         stack.enter_context(mock.patch.object(reach_gpt, "RECEIPT", str(root / "legacy-receipt.json")))
         stack.enter_context(mock.patch.object(reach_gpt, "find_codex", return_value="fake-codex"))
+        stack.enter_context(mock.patch.object(reach_gpt, "_wake_thread"))
         self.transport = stack.enter_context(mock.patch.object(reach_gpt.subprocess, "run"))
         self.transport.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
 
@@ -185,30 +186,40 @@ class DeliveryEntryTest(unittest.TestCase):
         self.assertEqual(groups[1]["options"][-1]["cwd"], str(self.workspace))
 
     def test_card_pick_new_window_opens_desktop_draft_and_explicit_new_registers(self):
-        # 1. 卡片点「新建」：宿主未确认打开草稿时拒绝回退后台
-        with ThreadingHTTPServer(("127.0.0.1", 0), CardHandler) as server:
-            server.answer_choice = 2
-            worker = threading.Thread(target=server.serve_forever, daemon=True)
-            worker.start()
-            try:
-                with mock.patch.dict(os.environ, {"CARD_PORT": str(server.server_port)}):
-                    code, output = self.invoke("--ask", "--new-cwd", str(self.workspace),
-                                               "--task", "new-win-task", "--card-timeout", "3")
-            finally:
-                server.shutdown()
-                worker.join(timeout=3)
-        self.assertEqual(code, 5, output)
-        self.assertIn("desktop_draft_not_confirmed", output)
-        self.transport.assert_not_called()
+        created_id = "dddddddd-0000-4000-8000-000000000004"
 
-        # 2. 卡片点「新建」：宿主确认打开前台草稿时返回 0，不悄悄跑后台 exec
+        def fake_direct_send(message_id, body, cwd, **kwargs):
+            self.assertEqual(Path(cwd).resolve(), self.workspace.resolve())
+            self.assertEqual(msg_envelope.parse(body)["from"], SENDER)
+            self.assertTrue(kwargs.get("open_desktop"))
+            self.assertTrue(kwargs.get("digest"))
+            path = self.home / "sessions" / f"rollout-fixture-{created_id}.jsonl"
+            path.write_text(json.dumps({"type": "session_meta", "payload": {"id": created_id}}) + "\n", encoding="utf-8")
+            os.utime(path, (time.time() - 180, time.time() - 180))
+            with contextlib.closing(sqlite3.connect(self.state_db)) as db, db:
+                db.execute("DELETE FROM threads WHERE id = ?", (created_id,))
+                db.execute("INSERT INTO threads VALUES (?, 'NewDirect', 'NewDirect', ?, 'vscode', 0, ?, ?)",
+                           (created_id, str(self.workspace), time.time() - 180, str(path)))
+            return 0, {
+                "state": "consumed",
+                "phase": "verified",
+                "messageId": message_id,
+                "threadId": created_id,
+                "desktopOpened": True,
+                "replyCount": 1,
+            }
+
+        # 1. 卡片点「新建」：宿主确认打开前台草稿时返回 0，不再重复直投
         with ThreadingHTTPServer(("127.0.0.1", 0), CardHandler) as server:
             server.answer_choice = 2
             server.desktop_draft_requested = True
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                with mock.patch.dict(os.environ, {"CARD_PORT": str(server.server_port)}):
+                with (
+                    mock.patch.dict(os.environ, {"CARD_PORT": str(server.server_port)}),
+                    mock.patch.object(send_codex.codex_direct, "send_once") as direct_mock,
+                ):
                     code, output = self.invoke("--ask", "--new-cwd", str(self.workspace),
                                                "--task", "new-win-task", "--card-timeout", "3")
             finally:
@@ -216,53 +227,73 @@ class DeliveryEntryTest(unittest.TestCase):
                 worker.join(timeout=3)
         self.assertEqual(code, 0, output)
         self.assertIn("desktop_draft_requested", output)
+        direct_mock.assert_not_called()
         self.transport.assert_not_called()
 
-        # 3. 显式 --new：走后台 codex exec (stdin 传正文)，登记 created_by_kit 并支持 --task 复用
-        created_id = "dddddddd-0000-4000-8000-000000000004"
-
-        def fake_exec_new(command, **kwargs):
-            self.assertEqual(command[1:4], ["exec", "--json", "-C"])
-            self.assertEqual(command[4], str(self.workspace))
-            self.assertEqual(command[5:7], ["--skip-git-repo-check", "-"])
-            body = kwargs.get("input") or ""
-            self.assertEqual(msg_envelope.parse(body)["from"], SENDER)
-            path = self.home / "sessions" / f"rollout-fixture-{created_id}.jsonl"
-            path.write_text(json.dumps({"type": "session_meta", "payload": {"id": created_id}}) + "\n", encoding="utf-8")
-            os.utime(path, (time.time() - 180, time.time() - 180))
-            with contextlib.closing(sqlite3.connect(self.state_db)) as db, db:
-                db.execute("INSERT INTO threads VALUES (?, 'NewExec', 'NewExec', ?, 'exec', 0, ?, ?)",
-                           (created_id, str(self.workspace), time.time() - 180, str(path)))
-            stdout = "\n".join([
-                json.dumps({"type": "thread.started", "thread_id": created_id}),
-                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "hello from new"}}),
-                json.dumps({"type": "turn.completed"}),
-            ]) + "\n"
-            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
-
-        self.transport.side_effect = fake_exec_new
-        code, output = self.invoke("--new", "--new-cwd", str(self.workspace), "--task", "new-win-task")
+        # 2. 卡片点「新建」：宿主未开草稿时，主路直接走 codex_direct 一键直投并保存 --task 选窗
+        with ThreadingHTTPServer(("127.0.0.1", 0), CardHandler) as server:
+            server.answer_choice = 2
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"CARD_PORT": str(server.server_port)}),
+                    mock.patch.object(send_codex.codex_direct, "send_once", side_effect=fake_direct_send) as direct_mock,
+                ):
+                    code, output = self.invoke("--ask", "--new-cwd", str(self.workspace),
+                                               "--task", "new-win-task", "--card-timeout", "3")
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
         self.assertEqual(code, 0, output)
-        self.assertEqual(self.last_receipt()["state"], "consumed")
-        self.assertEqual(self.last_receipt()["target"], created_id)
-        reg_data = json.loads(Path(reach_gpt.REG).read_text(encoding="utf-8"))
-        self.assertTrue(any(r.get("thread_id") == created_id and r.get("created_by_kit") for r in reg_data["lines"]))
+        self.assertIn("已直投并送达", output)
+        direct_mock.assert_called_once()
+        self.transport.assert_not_called()
+
+        # 3. 显式 --new：走 codex_direct 一键直投并支持 --task 复用；创建前环境失败才回退草稿
+        with mock.patch.object(send_codex.codex_direct, "send_once", side_effect=fake_direct_send) as direct_mock:
+            code, output = self.invoke("--new", "--new-cwd", str(self.workspace), "--task", "new-win-task")
+        self.assertEqual(code, 0, output)
+        direct_mock.assert_called_once()
+        state = json.loads(self.result.read_text(encoding="utf-8"))
+        self.assertEqual(state["mode"], "direct")
+        self.assertEqual(state["status"], "consumed")
+        self.assertTrue(state["resultKnown"])
+        self.assertEqual(state["thread"], created_id)
+
         code, output = self.invoke("--task", "new-win-task", "--dry-run")
         self.assertEqual(code, 0, output)
         self.assertIn(f"codex|local|{created_id}", output)
+
+        # 4. 创建前环境失败（code=2, creationStarted=False）回退草稿；越过创建边界绝不回退草稿
+        with (
+            mock.patch.object(send_codex.codex_direct, "send_once", return_value=(2, {"state": "unknown", "phase": "lua_launch_failed", "creationStarted": False})),
+            mock.patch.object(send_codex.codex_draft, "request_draft") as draft_mock,
+        ):
+            code, output = self.invoke("--new", "--new-cwd", str(self.workspace))
+        self.assertEqual(code, 0, output)
+        self.assertIn("direct_env_fallback_draft", output)
+        draft_mock.assert_called_once()
+
+        with (
+            mock.patch.object(send_codex.codex_direct, "send_once", return_value=(2, {"state": "unknown", "phase": "error", "creationStarted": True})),
+            mock.patch.object(send_codex.codex_draft, "request_draft") as draft_mock,
+        ):
+            code, output = self.invoke("--new", "--new-cwd", str(self.workspace))
+        self.assertEqual(code, 5, output)
+        draft_mock.assert_not_called()
 
     def test_new_window_blocks_protected_workspace_and_supports_dry_run(self):
         protected = self.workspace / "protected-workspace"
         protected.mkdir()
         code, output = self.invoke("--new", "--new-cwd", str(protected))
         self.assertEqual(code, 6, output)
-        self.assertIn("workspace_protected", output)
-        self.assertEqual(self.last_receipt()["state"], "refused")
+        self.assertIn("直投被拒", output)
         self.transport.assert_not_called()
 
         code, output = self.invoke("--new", "--new-cwd", str(self.workspace), "--dry-run")
         self.assertEqual(code, 0, output)
-        self.assertIn("[dry-run]", output)
+        self.assertIn("试跑", output)
         self.transport.assert_not_called()
 
     def test_card_port_three_tier_priority(self):

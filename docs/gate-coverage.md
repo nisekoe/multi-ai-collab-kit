@@ -2,8 +2,9 @@
 
 | 入口 | 实际检查 |
 | --- | --- |
-| `tools/send_codex.py` | 核对手动确认、选窗卡片、任务选择或来件回程地址。保存任务选择之后，复用时检查同工作区有无新候选。 |
-| `tools/reach_gpt.py` | 真投由统一入口调用。按完整地址复验归档、云端、受保护目录、工作区漂移，检查上一轮状态和已有排队。 |
+| `tools/send_codex.py` | 核对手动确认、选窗卡片、任务选择或来件回程地址。保存任务选择之后，复用时检查同工作区有无新候选；新建窗口默认走 `codex_direct.py` 一键直投，仅创建前环境失败回退草稿。 |
+| `tools/codex_direct.py` | 一键新建持久对话并直投首条：发前原子占位防重投、固定 `attemptId`（不符即失效占位行）、受保护目录拦截、rollout 原文＋回复双证与桌面同 ID 激活确证。 |
+| `tools/reach_gpt.py` | 真投由统一入口调用，默认 `--mode queue` 非阻塞插入式追加并唤醒现存活桌面实例。按完整地址复验归档、云端、受保护目录、工作区漂移，检查上一轮状态和已有排队。 |
 | `tools/picker.py` | 命令行显示候选与卡片预览。程序的 Codex 提交流程经统一入口复验。 |
 | `tools/porta_adapter.py` | 预演和真投均查绑定、身份及工作区，检查信封收件地址。可用 `PORTA_BINDING` 指定此前选中的窗口。 |
 | `tools/reach_dsh.py` | 按身份解析并复验选定目标。Harbor 插件执行自己的目标复验。 |
@@ -35,6 +36,14 @@ python tools/send_codex.py --thread "<会话号>" --confirmed --text "预演正�
 - `unknown` 超时或缺少证据。机器结果写 `status: null` 和 `resultKnown: false`。
 
 可用 `DELIVERY_HISTORY` 指定记录路径。Codex 的 `--result-file` 还会输出本次机器结果。遇到 `queued` 或 `unknown` 时，先核对原窗口记录再决定是否重试。
+
+## 三端插入式对话语义边界
+
+不同宿主平台对“向正在运行或空闲的会话插话”的原生能力不同，本协作包按平台真实语义如实适配：
+
+- **DSH（Harbor）**：`tools/reach_dsh.py` 默认 `--mode steer`，港湾插件 `plugins/dsh-plugin-harbor/lib/index.js` 原样透传 `steer` 给 `sessionController.prompt()`，且冷唤醒（`resolveAgent`）仅在 `!checked.live` 时触发。
+- **Codex**：无运行中直接中途插话接口，`tools/reach_gpt.py` 默认 `--mode queue`（非阻塞队列追加＋`codex://threads/<id>` 唤醒现存活桌面端）作为插入等价方案；需要同步阻塞续跑时显式传 `--mode sync`。
+- **Antigravity**：原生直连仅在目标会话 `IDLE` 时发起新回合；若目标会话处于 `RUNNING` 忙态则按闸拒收（退出码 `7`），不强行打断正在生成的回合。
 
 ## Porta 退出码与已知边界
 

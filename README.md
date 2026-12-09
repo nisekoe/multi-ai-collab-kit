@@ -32,9 +32,9 @@ python tools/channel_params.py
    - Codex 投递统一走 `tools/send_codex.py`：支持现场选窗（`--ask`）、复用任务选择（`--task`）和按完整回程地址原路回复；配置与预演见 [卡片服务接入](docs/setup-card-service.md)。
    - 已归档会话、受保护工作区、选定后目录漂移的目标一律拒投；目标正忙或上一轮中断时不盲目排队。详见 [投递闸覆盖范围](docs/gate-coverage.md)。
 2. **三端活窗桥接**
-   - **Codex CLI**：`send_codex.py` / `reach_gpt.py` / `codex_picker_adapter.py` / `route_policy.py`（当前默认主路；不同 Windows UAC 环境下的两条备选路径见 [Codex 投递方式](docs/codex-delivery.md)）
-   - **IDE Antigravity（纯 Python 直连）**：`antigravity_direct.py` ＋ `porta_adapter.py`（默认零常驻直连本机 Antigravity Language Server，兼容官方 `ConversationService` 与续发/步骤核验接口，无需安装第三方 Node 代理；保留可选 `PORTA_TRANSPORT=porta` 回退兼容；支持空窗自动解析默认模型与 `ERROR_MESSAGE` 拦截，退出码 `8`/`9` 与已知边界见 [投递闸覆盖范围](docs/gate-coverage.md)）＋ `ask_card.py --from-porta`（卡片内支持直接新建窗口与一步直投）
-   - **桌面端 DSH（Harbor）**：`reach_dsh.py` / `channel_params.py` / `session_identity.py` / `delivery_receipt.py` ＋ 宿主插件 [plugins/dsh-plugin-harbor](plugins/dsh-plugin-harbor)
+   - **Codex（正统直投主路）**：`codex_direct.py`（一键新建持久对话＋直投首条＋桌面同 ID 打开＋原子占位防重投，内置 Windows 关闭 UAC / High 令牌下的 Medium 受限令牌降权）＋ `send_codex.py` / `reach_gpt.py`（默认 `--mode queue` 非阻塞插入式追加并唤醒桌面端，`--mode sync` 作兜底）＋ `codex_draft.py`（原前台草稿方案作创建前环境失败备用）；详见 [Codex 投递方式](docs/codex-delivery.md)
+   - **IDE Antigravity（纯 Python 直连）**：`antigravity_direct.py` ＋ `porta_adapter.py`（默认零常驻直连本机 Antigravity Language Server，动态对齐原生 `ideName/ideVersion` 指纹并并发限时探活，保留可选 `PORTA_TRANSPORT=porta` 回退兼容；空闲起回合、忙态拒收 exit 7；支持空窗自动解析默认模型与 `ERROR_MESSAGE` 拦截，退出码 `8`/`9` 与已知边界见 [投递闸覆盖范围](docs/gate-coverage.md)）＋ `ask_card.py --from-porta`（卡片内支持直接新建窗口与一步直投）
+   - **桌面端 DSH（Harbor，默认插入式 `steer`）**：`reach_dsh.py`（默认 `--mode steer`）/ `channel_params.py` / `session_identity.py` / `delivery_receipt.py` ＋ 宿主插件 [plugins/dsh-plugin-harbor](plugins/dsh-plugin-harbor)（透传 `steer`，仅冷会话触发 `resolveAgent`）
    - 不必三端全装，只用其中任意两端也可独立工作。
 3. **ORIGIN 信任边界与消息信封**
    - `origin_envelope.py` / `msg_envelope.py` 为跨 Agent 消息加上去重信封与首行信任标签：
@@ -61,7 +61,7 @@ python tools/channel_params.py
 | `rules/core.md` / `tools/init_rules.py` | 通用协作规则正本与确定性幂等安装/校验器 |
 | `tools/card_service.py` / `tools/ask_card.py` / `tools/ensure_card_service.py` | 本机可视化选窗卡片服务与客户端 |
 | `tools/picker.py` / `tools/window_picker.py` | 跨三端统一候选聚合与选窗编排 |
-| `tools/send_codex.py` / `tools/reach_gpt.py` / `tools/codex_picker_adapter.py` / `tools/route_policy.py` | Codex 统一发送入口、候选发现、路由判定与发送层 |
+| `tools/codex_direct.py` / `tools/send_codex.py` / `tools/reach_gpt.py` / `tools/codex_draft.py` / `tools/codex_picker_adapter.py` / `tools/route_policy.py` | Codex 一键直投新建、统一选窗入口、默认 `queue` 投递与唤醒、Medium 降权激活与草稿备用 |
 | `tools/antigravity_direct.py` / `tools/porta_adapter.py` | Antigravity 纯标准库直连客户端（默认，零常驻）与适配器（保留 Porta 可选回退） |
 | `tools/reach_dsh.py` / `tools/channel_params.py` / `tools/session_identity.py` / `tools/delivery_receipt.py` | DSH 桥接腿、通道参数唯一解析、会话身份判别与回执 |
 | `tools/msg_envelope.py` / `tools/origin_envelope.py` / `tools/receipt_tri.py` | 消息去重信封、ORIGIN 信任头与四态回执 |

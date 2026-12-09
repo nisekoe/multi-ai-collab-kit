@@ -1,19 +1,23 @@
 # Codex 投递方式
 
-`tools/send_codex.py` 选择目标并把它交给 `tools/reach_gpt.py` 复验。先运行 `python tools/reach_gpt.py --list` 查看本机候选，或者按 [卡片说明](setup-card-service.md) 启动本机选窗服务。
+`tools/send_codex.py` 是统一投递入口：已有对话交由 `tools/reach_gpt.py` 复验与队列投递，新建对话默认交由 `tools/codex_direct.py` 一键直投。先运行 `python tools/reach_gpt.py --list` 查看本机候选，或者按 [卡片说明](setup-card-service.md) 启动本机选窗服务。
 
-- `--ask` 由用户在卡片上选。`--thread <会话号> --confirmed` 用于用户已点名的窗口。
-- 有来件回程地址时用 `--reply-to "codex|local|<会话号>"` 原址回复。
-- `--mode queue` 交给 Codex 队列消费。上一轮中断时会拒绝继续入队。已有待处理项时先等对方处理。
-- `--mode sync` 通过 Codex CLI 同步续跑。窗口忙时先等待。遇到已有写者冲突，保留原回执供核对。
-- `--dry-run` 复验并预览正文。`--file <文件>` 可读取 UTF-8 长文。
+- `--ask` 由用户在卡片上选已有会话，或点击分组末尾「＋ 新建窗口并直投首条（一次点击）」直接建窗并投递首条。
+- `--new --new-cwd <目录>` 直接在指定工作目录新建持久对话、直投首条并在桌面端打开同一条会话。
+- `--thread <会话号> --confirmed` 用于用户已点名的窗口；有来件回程地址时用 `--reply-to "codex|local|<会话号>"` 原址回复。
+- `--mode queue`（`reach_gpt.py` 与 `send_codex.py` 均已设为默认）：非阻塞追加到 Codex 队列并自动通过 `codex://threads/<id>` 唤醒现存活桌面实例（可用 `--no-wake` 关闭）。受限于 Codex 桌面端架构，目前没有“运行中直接中途插话”接口，以 `queue` 作为插入式协作的等价实现；上一轮中断或已有待处理项时会按闸拦截。
+- `--mode sync`（需显式指定，阻塞兜底）：通过 `codex exec resume` 同步续跑一轮，用于桌面端未运行时的兜底。
+- `--dry-run` 复验并预览正文，不弹卡、不落库、不启动后端。`--file <文件>` 可读取 UTF-8 长文。
 
 真实投递需要支持相应命令的 Codex CLI。工具优先读取 `KIT_CODEX_BIN`，其次从 PATH 或 Windows 桌面安装定位。只有本机可核实的窗口能用此桥接方式。具体的目标检查与回执见 [投递闸覆盖范围](gate-coverage.md)。
 
-## Windows 不同 UAC 环境下的三条投递路径
+## 主备投递路线与 Windows UAC 适配
 
-本协作包默认保留当前通用的活窗桥接主路，同时针对 Windows 两种不同的 UAC（用户账户控制）环境说明两条备选路径：
+本协作包从 `v0.11.0` 起将**正统直投＋默认非阻塞队列**升为主路，原前台草稿方案退为备用：
 
-1. **当前默认主路（本包内置）**：通过 `send_codex.py` / `reach_gpt.py` / `codex_draft.py` 走统一选窗、队列/同步模式与投后证据核验，开箱即用。
-2. **备选路径 A（Windows 开启 UAC 的标准环境）**：在默认开启 UAC 的常规桌面权限（Medium 完整性）下，系统原生支持直接通过 `codex://` 协议唤醒并接管对应窗口，无需额外降权处理。
-3. **备选路径 B（Windows 关闭 UAC / 默认管理员环境）**：部分用户习惯关闭系统 UAC（`EnableLUA=0`），此时普通脚本启动 `codex://` 协议可能以高完整性（High）拉起进程，导致与 MSIX 桌面端实例权限错配或窗口异常。此类特殊环境可采用“受限令牌降权（补齐当前用户默认 DACL + 显式 Medium 完整性 `S-1-16-8192`）直连启动 MSIX 包内桌面端可执行文件”的备选方案；该方案仅面向关闭 UAC 的特殊本机环境，不作为正常开启 UAC 用户的主推路径。
+1. **正统主路（新建：`codex_direct.py` 一键直投；续聊：`reach_gpt.py --mode queue` 默认）**：
+   - **一键新建直投**：通过官方 `codex app-server --listen stdio://` 完成 `initialize → thread/start → thread/name/set → turn/start → turn/completed → thread/read` 全链路，校验 rollout 原文一次与非空新回复双证后，通过 `codex://threads/<id>` 在桌面端打开同一条持久会话。
+   - **原子防重投账本**：发前写入 `_state/codex_direct/dispatch.sqlite3` 原子占位（`message_id` 主键 + 不可变输入稳定 `digest` + 每次尝试 `attemptId`）；同号同文重放零启动、同号异文拒投（exit 6）、遇 `attempt_mismatch` 时同步将占位库行置为 `unknown` 并剥离 `threadId`，绝不误报成功。
+   - **Windows 令牌与关 UAC 适配**：开启 UAC 的标准 Medium 完整性环境下直接运行；在关闭 UAC（`EnableLUA=0`）或管理员 High 完整性终端下，自动通过 `CreateRestrictedToken`（`DISABLE_MAX_PRIVILEGE | LUA_TOKEN` + 补齐当前用户默认 DACL + 显式 Medium 完整性 `S-1-16-8192`）降权拉起 `codex_direct` worker 与 MSIX 桌面端可执行文件，避免权限错配或重复实例。
+2. **备用路径（前台草稿 `codex_draft.py`）**：
+   - 保留原 `codex://threads/new` 前台草稿唤起与冷启动补发能力作为备用；仅当 `codex_direct` 在**任何创建请求发出之前**发生环境失败（`exit == 2` 且 `creationStarted == False`）且正文适合草稿长度时自动回退打开前台草稿，由用户手动确认发送。一旦越过创建边界，绝不回退草稿，统一按消息编号通过 `replay` / `status` 回查。

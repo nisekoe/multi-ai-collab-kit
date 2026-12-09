@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import ctypes
 import glob
 import json
@@ -79,6 +80,7 @@ class LSInstance:
     https_port: int
     csrf_token: str
     app_data_dir: str
+    ls_version: str = ""
     source: str = "daemon"
     scheme: str = "http"
 
@@ -92,6 +94,7 @@ class LSInstance:
             "httpPort": self.http_port,
             "httpsPort": self.https_port,
             "appDataDir": self.app_data_dir,
+            "lsVersion": self.ls_version,
             "source": self.source,
             "scheme": self.scheme,
         }
@@ -170,10 +173,10 @@ def _rpc_post(
 
 def discover_ls(
     target_app: str = "",
-    probe_timeout: float = 1.5,
+    probe_timeout: float = 0.45,
     daemon_dirs: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> List[LSInstance]:
-    """扫描 daemon/ls_*.json，批量查活并限时探活（HTTP 优先、HTTPS 兜底）。"""
+    """扫描 daemon/ls_*.json，批量查活并并发限时探活（HTTP 优先、HTTPS 兜底）。"""
     dirs = daemon_dirs if daemon_dirs is not None else DEFAULT_DAEMON_DIRS
     candidates: Dict[int, Tuple[float, LSInstance]] = {}
     for app_dir, rel_dir in dirs:
@@ -193,6 +196,7 @@ def discover_ls(
             http_port = int(data.get("httpPort") or 0)
             https_port = int(data.get("httpsPort") or 0)
             csrf = str(data.get("csrfToken") or "").strip()
+            ls_ver = str(data.get("lsVersion") or "").strip()
             if not pid or not csrf or (not http_port and not https_port):
                 continue
             if not is_pid_alive(pid):
@@ -207,13 +211,16 @@ def discover_ls(
                         https_port=https_port,
                         csrf_token=csrf,
                         app_data_dir=app_dir,
+                        ls_version=ls_ver,
                     ),
                 )
 
-    opener = _make_loopback_opener()
-    alive: List[LSInstance] = []
-    for _, inst in sorted(candidates.values(), key=lambda x: x[0], reverse=True):
-        probed = False
+    ordered = [inst for _, inst in sorted(candidates.values(), key=lambda x: x[0], reverse=True)]
+    if not ordered:
+        return []
+
+    def _probe_one(inst: LSInstance) -> Optional[LSInstance]:
+        opener = _make_loopback_opener()
         for scheme, port in (("http", inst.http_port), ("https", inst.https_port)):
             if not port:
                 continue
@@ -229,9 +236,10 @@ def discover_ls(
                     timeout=probe_timeout,
                 )
                 inst.scheme = scheme
-                probed = True
-                break
-            except PortaHttpError:
+                return inst
+            except PortaHttpError as exc:
+                if exc.status == 0:
+                    continue
                 try:
                     _rpc_post(
                         opener,
@@ -244,12 +252,20 @@ def discover_ls(
                         timeout=probe_timeout,
                     )
                     inst.scheme = scheme
-                    probed = True
-                    break
+                    return inst
                 except PortaHttpError:
                     continue
-        if probed:
-            alive.append(inst)
+        return None
+
+    if len(ordered) == 1:
+        res = _probe_one(ordered[0])
+        return [res] if res is not None else []
+
+    alive: List[LSInstance] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(ordered), 8)) as pool:
+        for res in pool.map(_probe_one, ordered):
+            if res is not None:
+                alive.append(res)
     return alive
 
 
@@ -432,12 +448,16 @@ class AntigravityDirectClient:
         model: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         """往已有对话续发消息（当前走 SendUserCascadeMessage；官方补齐续发接口时仅换此处）。"""
+        instances = self._get_instances()
+        inst = instances[0] if instances else None
+        meta: Dict[str, Any] = {
+            "ideName": (inst.app_data_dir if inst and inst.app_data_dir else "antigravity"),
+        }
+        if inst and inst.ls_version:
+            meta["ideVersion"] = inst.ls_version
+            meta["extensionVersion"] = inst.ls_version
         payload: Dict[str, Any] = {
-            "metadata": {
-                "ideName": "antigravity-direct",
-                "ideVersion": "0.1.0",
-                "extensionVersion": "0.1.0",
-            },
+            "metadata": meta,
             "cascadeId": conv_id,
             "items": [{"text": text}],
         }
@@ -449,7 +469,7 @@ class AntigravityDirectClient:
                 }
             }
         _ = client_message_id
-        return self._call(LEGACY_SVC, "SendUserCascadeMessage", payload)
+        return self._call(LEGACY_SVC, "SendUserCascadeMessage", payload, inst=inst)
 
 
 def main() -> int:

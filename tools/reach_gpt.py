@@ -13,14 +13,14 @@ r"""桌面助手 → GPT 桌面端（Codex 桌面窗口）：跟 push_feishu.py 
       与 sessions\<年>\<月>\<日>\rollout-*.jsonl（逐行事件）。桌面端与 CLI 读的是同一份。
 
     于是这一侧只有两条路：
-      ① 非阻塞投递（--mode queue）：codex queue --thread <id> --message <正文> --resume
+      ① 非阻塞插入式投递（--mode queue，默认）：codex queue --thread <id> --message <正文> --resume
          codex queue 官方标 Stable；--resume 需运行中的本地 daemon 或 --remote。
          本机 managed daemon（app-server，官方标 Experimental）因管理员终端起不来，
          但 ChatGPT 桌面端在跑时会独立消费队列、真跑一轮（2026-11-21 实测 turn_trigger=queue）。
          failed resume 仍 exit 0 只打 warning——不轻信退出码，投完有界轮询 rollout 判达。
          桌面端没在跑时 queue 只留言不消费，兜底 --mode sync。
          （历史：2026-11-18 不带 --resume 时桌面端不轮询，入队 48 秒 mtime 不动；带 --resume 后已变。）
-      ② 续跑（--mode sync，默认）：codex exec resume <id> <正文>
+      ② 续跑（--mode sync，需显式指定；阻塞兜底）：codex exec resume <id> <正文>
          在同一个 thread 上真的跑一轮，回复写进同一个 rollout——我们读得到。
          代价是一轮真模型调用（实测上一轮 114 秒，xhigh 档）。
 
@@ -97,6 +97,7 @@ import sys
 import time
 from pathlib import Path
 
+import codex_draft
 import codex_picker_adapter as picker
 import msg_envelope
 import receipt_tri
@@ -150,6 +151,18 @@ def find_codex() -> str:
     if candidates:
         return max(candidates, key=os.path.getmtime)
     raise RuntimeError("找不到 Codex 二进制。将它加入 PATH 或设置 KIT_CODEX_BIN。")
+
+
+def _wake_thread(thread_id: str, no_wake: bool = False) -> None:
+    """queue 仅写入共享库，桌面端需恢复/选中该会话才会消费；
+    通过官方深链 codex://threads/<id> 交给现存活桌面实例（单实例转交，不新起进程）。"""
+    if no_wake or os.name != "nt":
+        return
+    try:
+        codex_draft.activate_codex_uri("codex://threads/" + thread_id)
+        print("  wake: codex://threads/%s… 已请求桌面打开" % thread_id[:8])
+    except OSError as exc:
+        print("  wake 失败（不影响 queue 本体）：%s" % exc)
 
 
 def read_snapshot(registry_path=None):
@@ -493,8 +506,8 @@ def main(argv=None, *, selected=False, confirmed=False, from_addr="", task_id=""
     ap = argparse.ArgumentParser(description="桌面助手 → GPT 桌面端（Codex thread）")
     ap.add_argument("--text", help="要说的话（短）")
     ap.add_argument("--file", help="从文件读正文（长文本/中文多一律用它）")
-    ap.add_argument("--mode", choices=["sync", "queue"], default="sync",
-                    help="sync=真续跑一轮并等回复（默认，兜底）；queue=非阻塞投递（queue --resume＋有界轮询 rollout 判达，desktop 在跑才真消费）")
+    ap.add_argument("--mode", choices=["sync", "queue"], default="queue",
+                    help="queue=非阻塞插入式投递（默认，queue --resume＋有界轮询 rollout 判达，desktop 在跑才真消费）；sync=真续跑一轮并等回复（阻塞兜底，桌面没跑时需显式指定）")
     ap.add_argument("--thread", help="显式指定 thread UUID（仍要过合格检查）")
     ap.add_argument("--expected-cwd", help="选窗时的工作区路径（统一选窗器传入，提交前最终复验防父进程预检后到读库间的 cwd 漂移）")
     ap.add_argument("--nonce", default="", help="本次派发唯一标识（统一选窗器传入，回执按 nonce 归属本次提交）")
@@ -507,6 +520,7 @@ def main(argv=None, *, selected=False, confirmed=False, from_addr="", task_id=""
     ap.add_argument("--tail", type=int, default=0, help="看 GPT 最近 N 条")
     ap.add_argument("--force", action="store_true", help="他正在用那个窗口也照投")
     ap.add_argument("--no-prefix", action="store_true", help="不加署名头（不建议）")
+    ap.add_argument("--no-wake", action="store_true", help="queue 后不用 codex:// 协议唤醒现存活实例（默认唤醒）")
     ap.add_argument("--sync", action="store_true", help="刷新 会话登记.json（两处登记处合成）")
     ap.add_argument("--check", action="store_true", help="逐条核登记表：还在不在、可不可投、是不是云端")
     ap.add_argument("--alias", help="配合 --note：给某条线起别名／写用途，钉住长期工作线的地址")
@@ -780,6 +794,9 @@ def main(argv=None, *, selected=False, confirmed=False, from_addr="", task_id=""
         print((out + "\n" + err).strip()[:400])
         if warn:
             print("  ⚠ queue 带 warning（managed daemon 缺位常见）：desktop 在跑仍会消费，以 rollout 为准。")
+        _wake_thread(target["id"], args.no_wake)
+        wake_retry_at = time.time() + 15
+        wake_retried = False
         deadline = time.time() + QUEUE_WAIT
         landed = fresh = False
         ts = reply = ""
@@ -792,6 +809,9 @@ def main(argv=None, *, selected=False, confirmed=False, from_addr="", task_id=""
                 fresh = bool(ts)
             if landed and fresh and reply:
                 break
+            if (not landed) and (not wake_retried) and time.time() > wake_retry_at:
+                wake_retried = True
+                _wake_thread(target["id"], args.no_wake)
             time.sleep(3)
         replied = bool(landed and fresh and reply)
         ok = rc == 0 and replied

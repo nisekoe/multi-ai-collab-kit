@@ -188,6 +188,7 @@ class TestAntigravityDirect(unittest.TestCase):
                             "pid": os.getpid(),
                             "httpPort": port,
                             "httpsPort": 0,
+                            "lsVersion": "2.39.0",
                             "csrfToken": csrf,
                         }
                     ),
@@ -225,6 +226,14 @@ class TestAntigravityDirect(unittest.TestCase):
                 self.assertEqual(len(state.sent_payloads), 1)
                 self.assertEqual(state.sent_payloads[0]["cascadeId"], "conv-1")
                 self.assertEqual(state.sent_payloads[0]["items"], [{"text": "hello"}])
+                self.assertEqual(
+                    state.sent_payloads[0]["metadata"],
+                    {
+                        "ideName": "antigravity",
+                        "ideVersion": "2.39.0",
+                        "extensionVersion": "2.39.0",
+                    },
+                )
         finally:
             srv.shutdown()
             srv.server_close()

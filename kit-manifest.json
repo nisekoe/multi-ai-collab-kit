@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "channel": "stable",
-  "releasedAt": "2026-12-09",
+  "releasedAt": "2026-12-10",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-0.10.0.zip",
-      "sha256": "86201946b5b267029f6bdd906c7f4cecc9f626d8f5c063ed668c0a6dbf7d550d",
-      "size": 343170
+      "name": "kit-0.11.0.zip",
+      "sha256": "69b8418ce889f073d087a6857d9d9a675caf61f0fb99cc38928427ad672067fb",
+      "size": 371235
     }
   ],
   "plugins": [],
-  "notes": "见仓库提交记录"
+  "notes": "插入式对话三端适配、Codex 一键直投升主路（含 Windows 关 UAC 降权与原子防重投账本）、Antigravity 直连原生指纹与并发探活修复"
 }
