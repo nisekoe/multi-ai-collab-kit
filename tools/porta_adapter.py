@@ -577,23 +577,149 @@ class PortaHttpClient:
         return self._request_json("POST", f"/api/conversations/{safe_id}/messages", payload=payload)
 
 
+DEFAULT_PORTA_TRANSPORT = (
+    os.environ.get("PORTA_TRANSPORT")
+    or os.environ.get("ANTIGRAVITY_TRANSPORT")
+    or "direct"
+).strip().lower()
+
+
+class FallbackAntigravityClient:
+    """双后端传输包装器：优先 direct（直连 Antigravity LS），不可用时回退 porta。
+
+    幂等安全：
+      - 只读方法（get_health / get_conversations / get_models / get_steps_tail）：
+        primary 不可用或抛 PortaHttpError 时自动回退到 fallback。
+      - 写方法（post_message）：
+        仅在 primary 连接建立前失败（status == 0，未发出请求）时回退，HTTP 4xx/5xx 不盲目重发。
+    """
+
+    def __init__(
+        self,
+        primary: Any,
+        fallback: Any,
+    ) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.active_transport: str = "direct"
+
+    @staticmethod
+    def _health_ok(health: Any) -> bool:
+        if not isinstance(health, dict) or health.get("status") != "ok":
+            return False
+        servers = health.get("languageServers")
+        return isinstance(servers, list) and len(servers) > 0
+
+    def get_health(self) -> Dict[str, Any]:
+        try:
+            res = self.primary.get_health()
+            if self._health_ok(res):
+                self.active_transport = "direct"
+                return res
+        except PortaHttpError:
+            pass
+        res = self.fallback.get_health()
+        self.active_transport = "porta"
+        return res
+
+    def _call_readonly(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        first, second = (
+            (self.primary, self.fallback)
+            if self.active_transport == "direct"
+            else (self.fallback, self.primary)
+        )
+        first_label = "direct" if first is self.primary else "porta"
+        second_label = "porta" if first is self.primary else "direct"
+        try:
+            res = getattr(first, method_name)(*args, **kwargs)
+            self.active_transport = first_label
+            return res
+        except PortaHttpError:
+            res = getattr(second, method_name)(*args, **kwargs)
+            self.active_transport = second_label
+            return res
+
+    def get_conversations(self) -> Dict[str, Any]:
+        return self._call_readonly("get_conversations")
+
+    def get_models(self, timeout: float = 30.0) -> Dict[str, Any]:
+        return self._call_readonly("get_models", timeout=timeout)
+
+    def get_steps_tail(self, conv_id: str, tail: int = 12) -> Dict[str, Any]:
+        return self._call_readonly("get_steps_tail", conv_id, tail=tail)
+
+    def post_message(
+        self,
+        conv_id: str,
+        text: str,
+        client_message_id: str,
+        model: Optional[str] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        if self.active_transport == "porta":
+            return self.fallback.post_message(conv_id, text, client_message_id, model=model)
+        try:
+            return self.primary.post_message(conv_id, text, client_message_id, model=model)
+        except PortaHttpError as exc:
+            if exc.status != 0:
+                raise
+            self.active_transport = "porta"
+            return self.fallback.post_message(conv_id, text, client_message_id, model=model)
+
+
+def build_transport_client(
+    backend: Optional[str] = None,
+    *,
+    fallback_to_porta: bool = True,
+    base_url: str = DEFAULT_PORTA_BASE,
+    target_app: str = "",
+    timeout: float = 30.0,
+) -> Any:
+    """按配置构造传输客户端：默认 direct（带 porta 自动回退），可选 porta / direct-only。"""
+    mode = (
+        backend
+        if backend is not None
+        else (os.environ.get("PORTA_TRANSPORT") or os.environ.get("ANTIGRAVITY_TRANSPORT") or "direct")
+    ).strip().lower()
+
+    if mode == "porta":
+        return PortaHttpClient(base_url=base_url, target_app=target_app, timeout=timeout)
+
+    try:
+        from antigravity_direct import AntigravityDirectClient  # noqa: WPS433
+    except Exception:
+        if fallback_to_porta and mode != "direct-only":
+            return PortaHttpClient(base_url=base_url, target_app=target_app, timeout=timeout)
+        raise
+
+    direct_client = AntigravityDirectClient(target_app=target_app, timeout=timeout)
+    if mode == "direct-only" or not fallback_to_porta:
+        return direct_client
+    porta_client = PortaHttpClient(base_url=base_url, target_app=target_app, timeout=timeout)
+    return FallbackAntigravityClient(primary=direct_client, fallback=porta_client)
+
+
 # ── Porta 腿适配器主体 ──────────────────────────────────────────────────────
 
 class PortaAdapter:
-    """统一选窗器 · Porta（Antigravity）腿适配器。"""
+    """统一选窗器 · Antigravity 腿适配器（默认直连，支持 Porta 回退）。"""
 
     LEG = "porta"
 
     def __init__(
         self,
-        client: Optional[PortaHttpClient] = None,
+        client: Optional[Any] = None,
         registry: Optional[PortaRegistry] = None,
         busy_window_sec: int = DEFAULT_BUSY_WINDOW_SEC,
         require_whitelist: bool = False,
         now_fn: Callable[[], float] = _utc_now_ts,
         sleep_fn: Callable[[float], None] = time.sleep,
+        backend: Optional[str] = None,
+        fallback_to_porta: bool = True,
     ) -> None:
-        self.client = client or PortaHttpClient()
+        self.client = client if client is not None else build_transport_client(
+            backend=backend,
+            fallback_to_porta=fallback_to_porta,
+        )
         self.registry = registry or PortaRegistry()
         self.busy_window_sec = int(busy_window_sec)
         self.require_whitelist = bool(require_whitelist)

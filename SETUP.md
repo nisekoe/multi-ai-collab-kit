@@ -28,7 +28,7 @@ python tools/channel_params.py
    - 若要读取 DSH 压缩会话日志（`session_identity.py`），可按需安装 `zstandard`：`pip install zstandard`。
 2. **你实际使用的 AI 客户端与对应账号**
    - 桌面端（DSH）＋ 本仓库 `plugins/dsh-plugin-harbor` 插件；
-   - IDE 端（Antigravity，启用本地 Porta 接口，默认 `PORTA_BASE=http://127.0.0.1:3170`）；
+   - IDE 端（Antigravity：默认纯 Python 直连本机 Language Server，自动读取 `~/.gemini/antigravity/daemon/ls_*.json`，零常驻第三方代理；如需兼容旧代理可设 `PORTA_TRANSPORT=porta` 与 `PORTA_BASE`）；
    - CLI 端（Codex CLI，用于 `send_codex.py` / `reach_gpt.py` / `codex_picker_adapter.py`）。
    - 不必三端全装，只用其中任意两端也可独立使用。
 3. **Git（可选）**：仅源码克隆与 `make_release.py` 打包需要。
@@ -67,7 +67,8 @@ python tools/channel_params.py
 | `CARD_DIR` / `CARD_PORT` | 选窗卡片数据目录和端口（端口优先级：`CARD_PORT` ＞ `_state/通道.json` 的 `card_port` ＞ 默认 `8790`） | Windows 优先 `%LOCALAPPDATA%/.multi-ai-collab-kit/cards`，否则 `~/.multi-ai-collab-kit/cards`；端口 `8790` |
 | `DELIVERY_HISTORY` | 四态投递历史文件 | 与卡片目录同级的 `投递历史.jsonl` |
 | `KIT_CODEX_BIN` / `CODEX_HOME` | Codex 二进制与本机会话存储 | PATH 或 Windows 桌面端默认位置；存储默认 `~/.codex` |
-| `PORTA_BASE` | IDE 端本地 Porta 服务地址 | `http://127.0.0.1:3170` |
+| `PORTA_TRANSPORT` / `ANTIGRAVITY_TRANSPORT` | Antigravity 传输后端（`direct` 默认直连带回退 / `direct-only` 纯直连 / `porta` 切回代理） | `direct` |
+| `PORTA_BASE` | 仅在 Porta 回退模式下使用的本地代理地址 | `http://127.0.0.1:3170` |
 | `PROTECTED_WORKSPACES` | 受保护工作区关键词（逗号分隔，选窗器强制预排除） | `protected-workspace,private-zone` |
 | `FEISHU_LEGACY_SESSION_PREFIX` | 飞书历史会话 ID 前缀约定（可覆盖） | `dfc:` |
 

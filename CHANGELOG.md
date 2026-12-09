@@ -1,5 +1,14 @@
 # 变更记录
 
+## 0.10.0（2026-12-09）
+
+- **Antigravity 纯 Python 标准库直连架构（替代第三方 Porta 常驻代理）**：
+  - 新增 `tools/antigravity_direct.py`：零第三方依赖、零常驻进程，自动扫描 `~/.gemini/antigravity*/daemon/ls_*.json`（Windows 下用 `kernel32.OpenProcess` 微秒级批量查活、POSIX 用 `os.kill(pid, 0)`，HTTP 优先、HTTPS 兜底探活），在同端口以同一 `csrfToken` 实现双轨调用——合并官方 `product.v1.ConversationService`（权威标题/归档/`runState`）与内部 `exa.language_server_pb.LanguageServerService`（工作区元数据、模型列表、步骤拉取与续发消息）。
+  - `tools/porta_adapter.py`：新增 `FallbackAntigravityClient` 与 `build_transport_client()`，将 `PortaAdapter` 默认切换为 `direct` 直连后端，同时保留 `porta` 自动回退与 `PORTA_TRANSPORT` / `ANTIGRAVITY_TRANSPORT` 环境变量开关（`direct` / `direct-only` / `porta`）；写请求 `post_message` 仅在连接建立前失败（`status == 0`）时回退，HTTP 4xx/5xx 不盲目重发保幂等；上层选窗、四层身份保护、忙检与四态回执零改动。
+- **Codex Windows UAC 三路径文档补充**：
+  - `README.md` 与 `docs/codex-delivery.md` 明确列出当前默认主路，以及面向“Windows 开启 UAC 标准环境”与“Windows 关闭 UAC / 默认管理员环境（降权启动 MSIX）”的两条备选说明。
+- **测试补齐**：新增纯离线单元测试 `tests/test_antigravity_direct.py`（本地临时 mock LS 验证 `discover_ls`、双轨合并、5 接口契约、回退与写幂等）。
+
 ## 0.9.0（2026-12-01）
 
 - **异步远端 AI 桥接（Storage + Doorbell）**：

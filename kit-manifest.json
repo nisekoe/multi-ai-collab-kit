@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "channel": "stable",
-  "releasedAt": "2026-12-02",
+  "releasedAt": "2026-12-09",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-0.9.0.zip",
-      "sha256": "2b818b182d8aacf629850b9da11ed5b0e90a55c54da320686a3602bec64c90be",
-      "size": 336500
+      "name": "kit-0.10.0.zip",
+      "sha256": "86201946b5b267029f6bdd906c7f4cecc9f626d8f5c063ed668c0a6dbf7d550d",
+      "size": 343170
     }
   ],
   "plugins": [],
-  "notes": "新增异步远端 AI 桥接（Storage+Doorbell）、确定性只读知识包与云盘反向唤醒/三端主动弹卡监听"
+  "notes": "见仓库提交记录"
 }
