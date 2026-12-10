@@ -494,5 +494,126 @@ class TestAskCardNewWindow(unittest.TestCase):
         fake_adapter.deliver.assert_not_called()
 
 
+class TestNewConversationFirstMessageDelivery(unittest.TestCase):
+    """离线复现：详情有新窗但 100 条摘要漏项时，确认态首条投递应过闸，归档窗与未确认仍拦截。"""
+
+    def _make_client(self, detail_map: Dict[str, Dict[str, Any]]) -> Any:
+        class _Client:
+            def get_health(self) -> Dict[str, Any]:
+                return {"status": "ok", "languageServers": [{"appDataDir": "antigravity"}]}
+
+            def get_conversations(self) -> Dict[str, Any]:
+                return {
+                    "trajectorySummaries": {
+                        "existing-active-1": {
+                            "summary": "正在聊的窗口",
+                            "status": pa.STATUS_IDLE,
+                            "stepCount": 12,
+                            "lastModifiedTime": "2026-12-10T09:00:00Z",
+                            "createdTime": "2026-12-10T08:00:00Z",
+                            "workspaces": [{"workspaceFolderAbsoluteUri": "file:///f:/hub"}],
+                            "annotations": {"title": "正在聊的窗口", "archived": False},
+                            "trajectoryMetadata": {"projectId": "proj-hub-1"},
+                        }
+                    }
+                }
+
+            def get_conversation(self, conv_id: str) -> Any:
+                return detail_map.get(conv_id)
+
+            def get_models(self, timeout: float = 30.0) -> Dict[str, Any]:
+                return {
+                    "clientModelConfigs": [
+                        {"label": "Gemini Default", "modelOrAlias": {"model": "MODEL_TEST_DEFAULT"}}
+                    ]
+                }
+
+            def get_steps_tail(self, conv_id: str, tail: int = 12) -> Dict[str, Any]:
+                return {"offset": 0, "stepCount": 0, "steps": []}
+
+            def post_message(self, conv_id: str, text: str, client_message_id: str, model: Any = None) -> Any:
+                return 200, {"ok": True}
+
+        return _Client()
+
+    def test_detail_only_new_window_passes_when_confirmed_and_blocks_when_archived(self) -> None:
+        detail_map = {
+            "new-hub-active": {
+                "trajectoryId": "traj-new-1",
+                "status": pa.STATUS_IDLE,
+                "stepCount": 0,
+                "createdTime": "2026-12-10T09:10:53Z",
+                "workspaces": [{"workspaceFolderAbsoluteUri": "file:///f:/hub"}],
+                "annotations": {"archived": False},
+                "trajectoryMetadata": {"projectId": "proj-hub-1", "workspaceUris": ["file:///f:/hub"]},
+            },
+            "new-hub-archived": {
+                "trajectoryId": "traj-new-2",
+                "status": pa.STATUS_IDLE,
+                "stepCount": 0,
+                "createdTime": "2026-12-10T09:08:11Z",
+                "workspaces": [{"workspaceFolderAbsoluteUri": "file:///f:/hub"}],
+                "annotations": {"archived": True},
+                "trajectoryMetadata": {"projectId": "proj-hub-1", "workspaceUris": ["file:///f:/hub"]},
+            },
+        }
+        adapter = pa.PortaAdapter(client=self._make_client(detail_map), require_whitelist=False)
+
+        # 1) 摘要漏项但单窗详情活跃、未归档、人已确认 -> 放行并解析默认模型
+        code, info = adapter.deliver(
+            "new-hub-active",
+            "[速答] 首条离线复现测试",
+            peer_agent="gpt",
+            binding="new-hub-active",
+            confirmed=True,
+            confirmed_by="card_pick",
+            confirmed_basis="card_pick:gpt:__new__",
+            dry_run=True,
+        )
+        self.assertEqual(code, pa.EXIT_OK)
+        self.assertEqual(info["bindingVerdict"], "human_confirmed")
+        self.assertEqual(info["preStep"], 0)
+        self.assertEqual(info["model_used"], "MODEL_TEST_DEFAULT")
+
+        # 2) 单窗详情已归档 -> 即使 confirmed=True 也必须拒投
+        code_arch, info_arch = adapter.deliver(
+            "new-hub-archived",
+            "[速答] 归档窗不许投",
+            peer_agent="gpt",
+            binding="new-hub-archived",
+            confirmed=True,
+            confirmed_by="card_pick",
+            confirmed_basis="card_pick:gpt:__new__",
+            dry_run=True,
+        )
+        self.assertEqual(code_arch, pa.EXIT_TARGET_INVALID)
+        self.assertEqual(info_arch["stage"], "binding_check")
+        self.assertEqual(info_arch["reason"], "target_not_active")
+
+        # 3) 未确认（confirmed=False）投给 0 步新窗，且已有更活跃窗口 -> 保持原有限制拒投
+        code_unconf, info_unconf = adapter.deliver(
+            "new-hub-active",
+            "[速答] 未确认不许直接投新窗",
+            peer_agent="gpt",
+            binding="existing-active-1",
+            confirmed=False,
+            dry_run=True,
+        )
+        self.assertEqual(code_unconf, pa.EXIT_TARGET_INVALID)
+        self.assertEqual(info_unconf["stage"], "binding_check")
+        self.assertEqual(info_unconf["reason"], "chosen_not_bound")
+
+        # 4) 0 步新窗存在时，向已绑定的在用老窗投递（confirmed=False）不被空窗顶掉（F3 口径）
+        code_old, info_old = adapter.deliver(
+            "existing-active-1",
+            "[速答] 继续老窗",
+            peer_agent="gpt",
+            binding="existing-active-1",
+            confirmed=False,
+            dry_run=True,
+        )
+        self.assertEqual(code_old, pa.EXIT_OK)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -25,6 +25,11 @@ class _MockLSState:
     def __init__(self, csrf: str) -> None:
         self.csrf = csrf
         self.sent_payloads: list[dict[str, Any]] = []
+        self.create_official_payloads: list[dict[str, Any]] = []
+        self.start_cascade_payloads: list[dict[str, Any]] = []
+        self.extra_legacy_summaries: dict[str, dict[str, Any]] = {}
+        self.single_legacy_details: dict[str, dict[str, Any]] = {}
+        self.single_official_convs: dict[str, dict[str, Any]] = {}
 
 
 def _start_mock_ls(csrf: str) -> Tuple[HTTPServer, _MockLSState]:
@@ -62,34 +67,66 @@ def _start_mock_ls(csrf: str) -> Tuple[HTTPServer, _MockLSState]:
                         },
                     )
                     return
+                if self.path.endswith("/GetConversation"):
+                    cid = str(body.get("conversationId") or "")
+                    if cid in state.single_official_convs:
+                        self._send(200, state.single_official_convs[cid])
+                    else:
+                        self._send(404, {"error": "not_found"})
+                    return
+                if self.path.endswith("/CreateConversation"):
+                    state.create_official_payloads.append(body)
+                    self._send(
+                        200,
+                        {
+                            "conversation": {
+                                "id": "conv-official-created-1",
+                                "metadata": {
+                                    "projectId": body.get("projectId", ""),
+                                    "createTime": "2026-12-10T09:15:00Z",
+                                },
+                                "annotations": {},
+                                "state": {"runState": "RUN_STATE_IDLE"},
+                            }
+                        },
+                    )
+                    return
 
             if self.path.startswith(f"/{AD.LEGACY_SVC}/"):
                 if self.headers.get("x-codeium-csrf-token") != state.csrf:
                     self._send(401, {"code": "unauthenticated"})
                     return
                 if self.path.endswith("/GetAllCascadeTrajectories"):
-                    self._send(
-                        200,
-                        {
-                            "trajectorySummaries": {
-                                "conv-1": {
-                                    "summary": "Legacy Summary",
-                                    "status": PA.STATUS_RUNNING,
-                                    "stepCount": 5,
-                                    "lastModifiedTime": "2026-12-09T15:00:00Z",
-                                    "workspaces": [
-                                        {"workspaceFolderAbsoluteUri": "file:///X:/demo/repo"}
-                                    ],
-                                },
-                                "conv-2": {
-                                    "summary": "Busy Summary",
-                                    "status": PA.STATUS_IDLE,
-                                    "stepCount": 2,
-                                    "lastModifiedTime": "2026-12-09T14:00:00Z",
-                                },
-                            }
+                    merged_summaries: Dict[str, Any] = {
+                        "conv-1": {
+                            "summary": "Legacy Summary",
+                            "status": PA.STATUS_RUNNING,
+                            "stepCount": 5,
+                            "lastModifiedTime": "2026-12-09T15:00:00Z",
+                            "workspaces": [
+                                {"workspaceFolderAbsoluteUri": "file:///X:/demo/repo"}
+                            ],
                         },
-                    )
+                        "conv-2": {
+                            "summary": "Busy Summary",
+                            "status": PA.STATUS_IDLE,
+                            "stepCount": 2,
+                            "lastModifiedTime": "2026-12-09T14:00:00Z",
+                        },
+                    }
+                    merged_summaries.update(state.extra_legacy_summaries)
+                    self._send(200, {"trajectorySummaries": merged_summaries})
+                    return
+                if self.path.endswith("/GetCascadeTrajectory"):
+                    cid = str(body.get("cascadeId") or "")
+                    if cid in state.single_legacy_details:
+                        self._send(200, state.single_legacy_details[cid])
+                    else:
+                        self._send(404, {"error": "not_found"})
+                    return
+                if self.path.endswith("/StartCascade"):
+                    state.start_cascade_payloads.append(body)
+                    self._send(200, {"cascadeId": "conv-legacy-created-1"})
                     return
                 if self.path.endswith("/GetCascadeModelConfigData"):
                     self._send(200, {"clientModelConfigs": [{"label": "model-a"}, {"label": "model-b"}]})
@@ -293,6 +330,110 @@ class TestAntigravityDirect(unittest.TestCase):
             c2.post_message("conv-1", "hi", "cid-2")
         self.assertEqual(ctx.exception.status, 500)
         self.assertEqual(f2.calls, [])
+
+    def test_zero_step_new_conversation_not_truncated_and_create_binds_project_id(self) -> None:
+        csrf = "test-csrf-new-conv"
+        srv, state = _start_mock_ls(csrf)
+        try:
+            # 模拟 105 条有 lastModifiedTime 的老会话 + 1 条刚建的 0 步新窗（无 lastModifiedTime，仅 createdTime）
+            for idx in range(105):
+                state.extra_legacy_summaries[f"old-{idx:03d}"] = {
+                    "summary": f"Old {idx}",
+                    "status": PA.STATUS_IDLE,
+                    "stepCount": 4,
+                    "lastModifiedTime": f"2026-12-08T10:{idx // 60:02d}:{idx % 60:02d}Z",
+                }
+            state.extra_legacy_summaries["brand-new-zero-step"] = {
+                "trajectoryId": "traj-new-0",
+                "status": PA.STATUS_IDLE,
+                "createdTime": "2026-12-10T09:12:00Z",
+                "workspaces": [{"workspaceFolderAbsoluteUri": "file:///f:/hub"}],
+                "trajectoryMetadata": {
+                    "workspaceUris": ["file:///f:/hub"],
+                    "createdAt": "2026-12-10T09:12:00Z",
+                },
+            }
+            state.single_legacy_details["detail-only-new"] = {
+                "status": PA.STATUS_IDLE,
+                "numTotalSteps": 0,
+                "trajectory": {
+                    "trajectoryId": "traj-detail-1",
+                    "cascadeId": "detail-only-new",
+                    "metadata": {
+                        "workspaces": [{"workspaceFolderAbsoluteUri": "file:///f:/hub"}],
+                        "workspaceUris": ["file:///f:/hub"],
+                        "createdAt": "2026-12-10T09:15:00Z",
+                    },
+                },
+            }
+            state.single_official_convs["detail-only-new"] = {
+                "id": "detail-only-new",
+                "metadata": {"projectId": "proj-hub-1", "createTime": "2026-12-10T09:15:00Z"},
+                "annotations": {"archived": False},
+                "state": {"runState": "RUN_STATE_IDLE"},
+            }
+
+            port = srv.server_address[1]
+            with TemporaryDirectory() as td:
+                ls_file = Path(td) / f"ls_{port}.json"
+                ls_file.write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "httpPort": port,
+                            "httpsPort": 0,
+                            "lsVersion": "2.39.0",
+                            "csrfToken": csrf,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                proj_dir = Path(td) / "projects"
+                proj_dir.mkdir()
+                (proj_dir / "proj-hub-1.json").write_text(
+                    json.dumps(
+                        {
+                            "id": "proj-hub-1",
+                            "name": "hub",
+                            "projectResources": {
+                                "resources": [
+                                    {"gitFolder": {"folderUri": "file:///f%3A/hub", "defaultBranch": "master"}}
+                                ]
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                client = AD.AntigravityDirectClient(daemon_dirs=(("antigravity", td),))
+                summaries = client.get_conversations()["trajectorySummaries"]
+                self.assertEqual(len(summaries), 100)
+                self.assertIn("brand-new-zero-step", summaries)
+                # 不伪造 lastModifiedTime，保持 F3 空窗口径
+                self.assertNotIn("lastModifiedTime", summaries["brand-new-zero-step"])
+
+                detail_summary = client.get_conversation("detail-only-new")
+                self.assertIsNotNone(detail_summary)
+                assert detail_summary is not None
+                self.assertEqual(detail_summary["trajectoryMetadata"]["projectId"], "proj-hub-1")
+                self.assertEqual(detail_summary["status"], PA.STATUS_IDLE)
+                self.assertEqual(detail_summary["stepCount"], 0)
+
+                # 命中项目配置 -> 走官方 CreateConversation 并绑定 projectId
+                created = client.create_conversation("file:///f:/hub", projects_dir=proj_dir)
+                self.assertEqual(created["cascadeId"], "conv-official-created-1")
+                self.assertEqual(created["projectId"], "proj-hub-1")
+                self.assertEqual(created["transport"], "direct_official")
+                self.assertEqual(state.create_official_payloads, [{"projectId": "proj-hub-1"}])
+
+                # 未注册为项目的工作区 -> 回退 StartCascade
+                created_adhoc = client.create_conversation("file:///x:/adhoc", projects_dir=proj_dir)
+                self.assertEqual(created_adhoc["cascadeId"], "conv-legacy-created-1")
+                self.assertEqual(created_adhoc["transport"], "direct_legacy")
+                self.assertEqual(state.start_cascade_payloads[0]["workspaceFolderAbsoluteUri"], "file:///x:/adhoc")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

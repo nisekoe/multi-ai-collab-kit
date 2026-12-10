@@ -35,8 +35,10 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
@@ -131,6 +133,105 @@ def _make_loopback_opener() -> urllib.request.OpenerDirector:
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=ctx),
     )
+
+
+def _normalize_uri_path_key(uri_or_path: str) -> str:
+    """将 file:// URI 或本地路径归一为可比较的路径键（忽略盘符大小写、斜杠与末尾斜杠）。"""
+    raw = str(uri_or_path or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith("file:///"):
+        raw = raw[8:]
+    elif raw.lower().startswith("file://"):
+        raw = raw[7:]
+    decoded = urllib.parse.unquote(raw).replace("\\", "/").strip().rstrip("/")
+    if len(decoded) >= 2 and decoded[1] == ":":
+        decoded = decoded[0].lower() + decoded[1:]
+    return decoded.lower() if os.name == "nt" else decoded
+
+
+def resolve_project_id_for_workspace(
+    workspace_uri: str,
+    *,
+    projects_dir: Optional[str | Path] = None,
+) -> str:
+    """根据 ~/.gemini/config/projects/*.json 把工作区 URI 映射为对应 Antigravity projectId。"""
+    target_key = _normalize_uri_path_key(workspace_uri)
+    if not target_key:
+        return ""
+    base = Path(projects_dir) if projects_dir is not None else (Path.home() / ".gemini" / "config" / "projects")
+    if not base.is_dir():
+        return ""
+    for path in sorted(base.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid = str(data.get("id") or "").strip()
+        if not pid:
+            continue
+        resources = (data.get("projectResources") or {}).get("resources")
+        if not isinstance(resources, list):
+            continue
+        for res in resources:
+            if not isinstance(res, dict):
+                continue
+            cand_uris = [res.get("folderUri")]
+            git_folder = res.get("gitFolder")
+            if isinstance(git_folder, dict):
+                cand_uris.append(git_folder.get("folderUri"))
+            for cand in cand_uris:
+                if cand and _normalize_uri_path_key(str(cand)) == target_key:
+                    return pid
+    return ""
+
+
+def _build_summary_from_detail(
+    conv_id: str,
+    legacy_detail: Optional[Dict[str, Any]],
+    official_conv: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """将单窗详情（GetCascadeTrajectory + ConversationService/GetConversation）合并为摘要结构。"""
+    if not isinstance(legacy_detail, dict) and not isinstance(official_conv, dict):
+        return None
+    traj = (legacy_detail.get("trajectory") or {}) if isinstance(legacy_detail, dict) else {}
+    tmeta = dict(traj.get("metadata") or {}) if isinstance(traj.get("metadata"), dict) else {}
+    ometa = (official_conv.get("metadata") or {}) if isinstance(official_conv, dict) else {}
+    ostate = (official_conv.get("state") or {}) if isinstance(official_conv, dict) else {}
+    oann = (official_conv.get("annotations") or {}) if isinstance(official_conv, dict) else {}
+
+    if ometa.get("projectId") and not tmeta.get("projectId"):
+        tmeta["projectId"] = str(ometa["projectId"])
+    if ometa.get("rootConversationId") and not tmeta.get("rootConversationId"):
+        tmeta["rootConversationId"] = str(ometa["rootConversationId"])
+
+    created = str(tmeta.get("createdAt") or ometa.get("createTime") or "").strip()
+    status = str((legacy_detail or {}).get("status") or "").strip()
+    run_state = ostate.get("runState")
+    if run_state in _RUN_STATE_TO_CASCADE:
+        status = _RUN_STATE_TO_CASCADE[run_state]
+    step_count = int((legacy_detail or {}).get("numTotalSteps") or 0)
+    last_mod = str(ostate.get("updateTime") or "").strip()
+    if step_count <= 0 and last_mod == created:
+        last_mod = ""
+
+    entry: Dict[str, Any] = {
+        "trajectoryId": str(traj.get("trajectoryId") or ""),
+        "status": status,
+        "stepCount": step_count,
+        "createdTime": created,
+        "workspaces": tmeta.get("workspaces") if isinstance(tmeta.get("workspaces"), list) else [],
+        "annotations": dict(oann) if isinstance(oann, dict) else {},
+        "trajectoryMetadata": tmeta,
+    }
+    if last_mod:
+        entry["lastModifiedTime"] = last_mod
+    summary_text = str(ostate.get("summary") or "").strip()
+    if summary_text:
+        entry["summary"] = summary_text
+    return entry
 
 
 def _rpc_post(
@@ -385,7 +486,11 @@ class AntigravityDirectClient:
 
         for cid, conv in official_map.items():
             entry = merged.get(cid)
+            ometa = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
             if entry is None:
+                synthesized = _build_summary_from_detail(cid, None, conv)
+                if synthesized is not None:
+                    merged[cid] = synthesized
                 continue
             ann = conv.get("annotations")
             if isinstance(ann, dict):
@@ -394,18 +499,124 @@ class AntigravityDirectClient:
                     if v is not None:
                         base_ann[k] = v
                 entry["annotations"] = base_ann
+            if ometa.get("projectId"):
+                tmeta = dict(entry.get("trajectoryMetadata") or {}) if isinstance(entry.get("trajectoryMetadata"), dict) else {}
+                tmeta.setdefault("projectId", str(ometa["projectId"]))
+                entry["trajectoryMetadata"] = tmeta
             state = conv.get("state")
             if isinstance(state, dict):
                 rs = state.get("runState")
                 if rs in _RUN_STATE_TO_CASCADE:
                     entry["status"] = _RUN_STATE_TO_CASCADE[rs]
 
+        # 刚创建的 0 步新窗暂无 lastModifiedTime，排序时回退 createdTime 避免沉底被前 100 截断；
+        # 保留原始 lastModifiedTime 不改写，维持上层 F3 空窗不顶替在用绑定的口径。
         ordered_items = sorted(
             merged.items(),
-            key=lambda kv: str(kv[1].get("lastModifiedTime") or ""),
+            key=lambda kv: str(kv[1].get("lastModifiedTime") or kv[1].get("createdTime") or ""),
             reverse=True,
         )[:100]
         return {"trajectorySummaries": dict(ordered_items)}
+
+    def get_conversation(self, conv_id: str) -> Optional[Dict[str, Any]]:
+        """按单窗 ID 读取轨迹元数据与官方状态，返回与 trajectorySummaries 同构的摘要字典。"""
+        cid = (conv_id or "").strip()
+        if not cid:
+            return None
+        instances = self._get_instances()
+        if not instances:
+            raise PortaHttpError("未发现存活的 Antigravity Language Server", status=0)
+        inst = instances[0]
+
+        legacy_detail: Optional[Dict[str, Any]] = None
+        official_conv: Optional[Dict[str, Any]] = None
+        last_conn_err: Optional[PortaHttpError] = None
+
+        try:
+            _, legacy_detail = self._call(
+                LEGACY_SVC, "GetCascadeTrajectory", {"cascadeId": cid}, inst=inst
+            )
+        except PortaHttpError as exc:
+            if exc.status == 0:
+                last_conn_err = exc
+
+        try:
+            _, official_conv = self._call(
+                OFFICIAL_SVC,
+                "GetConversation",
+                {"conversationId": cid},
+                inst=inst,
+                timeout=min(self.timeout, 10.0),
+            )
+        except PortaHttpError as exc:
+            if exc.status == 0 and last_conn_err is None:
+                last_conn_err = exc
+
+        if legacy_detail is None and official_conv is None:
+            if last_conn_err is not None:
+                raise last_conn_err
+            return None
+        return _build_summary_from_detail(cid, legacy_detail, official_conv)
+
+    def create_conversation(
+        self,
+        workspace_uri: str = "",
+        *,
+        project_id: str = "",
+        title: str = "",
+        projects_dir: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        """新建 Antigravity 会话：匹配到 projectId 时优先走官方 CreateConversation 保留项目归属，否则回退 StartCascade。"""
+        instances = self._get_instances()
+        if not instances:
+            raise PortaHttpError("未发现存活的 Antigravity Language Server", status=0)
+        inst = instances[0]
+        ws = (workspace_uri or "").strip()
+        eff_pid = (project_id or "").strip() or resolve_project_id_for_workspace(ws, projects_dir=projects_dir)
+
+        if eff_pid:
+            req_body: Dict[str, Any] = {"projectId": eff_pid}
+            if (title or "").strip():
+                req_body["title"] = title.strip()
+            try:
+                _, data = self._call(OFFICIAL_SVC, "CreateConversation", req_body, inst=inst)
+                conv = data.get("conversation") if isinstance(data.get("conversation"), dict) else {}
+                conv_id = str(conv.get("id") or data.get("id") or "").strip()
+                if not conv_id:
+                    raise PortaHttpError("CreateConversation 未返回会话 ID", status=500)
+                return {
+                    "cascadeId": conv_id,
+                    "conversation": conv,
+                    "projectId": eff_pid,
+                    "transport": "direct_official",
+                }
+            except PortaHttpError as exc:
+                if exc.status == 0 or exc.status in (401, 403):
+                    raise
+                # 旧版 LS 不支持官方 CreateConversation 时降级 StartCascade
+
+        meta: Dict[str, Any] = {
+            "ideName": (inst.app_data_dir if inst.app_data_dir else "antigravity"),
+        }
+        if inst.ls_version:
+            meta["ideVersion"] = inst.ls_version
+            meta["extensionVersion"] = inst.ls_version
+        payload: Dict[str, Any] = {
+            "metadata": meta,
+            "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+        }
+        if ws:
+            payload["workspaceFolderAbsoluteUri"] = ws
+            payload["workspaceUris"] = [ws]
+        _, data = self._call(LEGACY_SVC, "StartCascade", payload, inst=inst)
+        conv_id = str(data.get("cascadeId") or "").strip()
+        if not conv_id:
+            raise PortaHttpError("StartCascade 未返回 cascadeId", status=500)
+        return {
+            "cascadeId": conv_id,
+            "projectId": eff_pid,
+            "transport": "direct_legacy",
+        }
 
     def get_models(self, timeout: float = 30.0) -> Dict[str, Any]:
         _, data = self._call(

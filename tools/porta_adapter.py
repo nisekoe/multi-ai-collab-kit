@@ -551,6 +551,47 @@ class PortaHttpClient:
         _, data = self._request_json("GET", "/api/conversations")
         return data
 
+    def get_conversation(self, conv_id: str) -> Optional[Dict[str, Any]]:
+        safe_id = urllib.parse.quote(conv_id, safe="")
+        try:
+            _, data = self._request_json("GET", f"/api/conversations/{safe_id}")
+        except PortaHttpError as exc:
+            if exc.status in (400, 404):
+                return None
+            raise
+        if not isinstance(data, dict):
+            return None
+        traj = data.get("trajectory") if isinstance(data.get("trajectory"), dict) else {}
+        tmeta = dict(traj.get("metadata") or {}) if isinstance(traj.get("metadata"), dict) else {}
+        if not traj and not data.get("status"):
+            return None
+        return {
+            "trajectoryId": str(traj.get("trajectoryId") or ""),
+            "status": str(data.get("status") or ""),
+            "stepCount": int(data.get("numTotalSteps") or 0),
+            "createdTime": str(tmeta.get("createdAt") or ""),
+            "workspaces": tmeta.get("workspaces") if isinstance(tmeta.get("workspaces"), list) else [],
+            "annotations": {},
+            "trajectoryMetadata": tmeta,
+        }
+
+    def create_conversation(
+        self,
+        workspace_uri: str = "",
+        *,
+        project_id: str = "",
+        title: str = "",
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if (workspace_uri or "").strip():
+            payload["workspaceFolderAbsoluteUri"] = workspace_uri.strip()
+        if (project_id or "").strip():
+            payload["projectId"] = project_id.strip()
+        if (title or "").strip():
+            payload["title"] = title.strip()
+        _, data = self._request_json("POST", "/api/conversations", payload=payload)
+        return data
+
     def get_models(self, timeout: float = 30.0) -> Dict[str, Any]:
         _, data = self._request_json("GET", "/api/models", timeout=max(float(timeout), float(self.timeout)))
         return data
@@ -641,6 +682,26 @@ class FallbackAntigravityClient:
 
     def get_conversations(self) -> Dict[str, Any]:
         return self._call_readonly("get_conversations")
+
+    def get_conversation(self, conv_id: str) -> Optional[Dict[str, Any]]:
+        return self._call_readonly("get_conversation", conv_id)
+
+    def create_conversation(
+        self,
+        workspace_uri: str = "",
+        *,
+        project_id: str = "",
+        title: str = "",
+    ) -> Dict[str, Any]:
+        if self.active_transport == "porta":
+            return self.fallback.create_conversation(workspace_uri, project_id=project_id, title=title)
+        try:
+            return self.primary.create_conversation(workspace_uri, project_id=project_id, title=title)
+        except PortaHttpError as exc:
+            if exc.status != 0:
+                raise
+            self.active_transport = "porta"
+            return self.fallback.create_conversation(workspace_uri, project_id=project_id, title=title)
 
     def get_models(self, timeout: float = 30.0) -> Dict[str, Any]:
         return self._call_readonly("get_models", timeout=timeout)
@@ -842,6 +903,7 @@ class PortaAdapter:
             truncated=truncated,
             meta={
                 "stepCount": int(raw.get("stepCount") or 0),
+                "lastModifiedTime": str(raw.get("lastModifiedTime") or ""),
                 "createdTime": str(raw.get("createdTime") or ""),
                 "projectName": project_name,
                 "projectId": project_id,
@@ -900,6 +962,26 @@ class PortaAdapter:
             ok=True, code=EXIT_OK, hostId=host_id, candidates=cands,
             truncated=truncated, total_raw=total_raw,
         )
+
+    def _hydrate_missing_candidate(self, conv_id: str, er: EnumerateResult) -> Optional[UnifiedCandidate]:
+        """摘要列表漏项（如刚建的 0 步新窗或超 100 条窗口）时，按单窗详情补齐候选再过同一投递闸。"""
+        want = (conv_id or "").strip()
+        if not want or not er.ok:
+            return None
+        if any(c.id == want for c in er.candidates):
+            return None
+        getter = getattr(self.client, "get_conversation", None)
+        if not callable(getter):
+            return None
+        try:
+            raw = getter(want)
+        except PortaHttpError:
+            return None
+        if not isinstance(raw, dict):
+            return None
+        cand = self._normalize_entry(want, raw, er.hostId, er.truncated, self._now())
+        er.candidates.append(cand)
+        return cand
 
     # ── 3. 用户 §12 卡片预排除＋重名副标生成 ──────────────────────────────
 
@@ -988,6 +1070,8 @@ class PortaAdapter:
                 )
 
         hit = next((c for c in er.candidates if c.id == want), None)
+        if hit is None:
+            hit = self._hydrate_missing_candidate(want, er)
         if hit is None:
             return VerifyResult(
                 False, EXIT_TARGET_INVALID, None, "not_found",
@@ -1490,6 +1574,8 @@ class PortaAdapter:
 
         # 投前二次复验（防选完卡片犹豫期间窗变 RUNNING/关闭/归档）；同一份枚举既供复验也供 POST（GPT桥复审#2）
         er = self.enumerate()
+        if er.ok and conv_id and not any(c.id == conv_id.strip() for c in er.candidates):
+            self._hydrate_missing_candidate(conv_id.strip(), er)
 
         # 投前现查绑定（单一正本 binding_verdict：排归档、按 lastModifiedTime 排、无关新窗放行、支持人点名确认）
         _binding = (binding if binding is not None else os.environ.get("PORTA_BINDING", "")).strip()
@@ -1499,7 +1585,8 @@ class PortaAdapter:
                 "title": c.title,
                 "cwd": c.cwd,
                 "project": (c.meta or {}).get("projectId") or "",
-                "last": c.lastActivity or (c.meta or {}).get("lastModifiedTime") or "",
+                "last": (c.meta or {}).get("lastModifiedTime")
+                or ("" if int((c.meta or {}).get("stepCount") or 0) <= 0 else c.lastActivity),
                 "created": (c.meta or {}).get("createdTime") or "",
                 "stepCount": (c.meta or {}).get("stepCount"),
                 "archived": (c.status == "archived") or (getattr(c, "unusableReason", None) == "archived"),

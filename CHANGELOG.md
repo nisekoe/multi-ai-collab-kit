@@ -1,5 +1,16 @@
 # 变更记录
 
+## 0.12.1（2026-12-10）
+
+- **Antigravity 新建窗口首条投递与项目归属修复**：
+  - `tools/antigravity_direct.py`：`get_conversations()` 排序截断前 100 时对无 `lastModifiedTime` 的 0 步新窗回退按 `createdTime` 排序（不伪造写回 `lastModifiedTime`，保留 F3 空窗不顶替在用绑定的口径）；新增 `get_conversation(conv_id)` 单窗详情合并（`GetCascadeTrajectory` + 官方 `ConversationService/GetConversation`）；新增 `resolve_project_id_for_workspace()` 与 `create_conversation()`，工作区命中 `~/.gemini/config/projects/*.json` 时优先走官方 `CreateConversation(projectId=...)` 保留项目归属，未登记目录回退 `StartCascade`。
+  - `tools/porta_adapter.py`：`PortaHttpClient` 与 `FallbackAntigravityClient` 补齐 `get_conversation()` 与 `create_conversation()`；`PortaAdapter` 新增 `_hydrate_missing_candidate()`，在 100 条摘要漏项时按单窗详情补齐候选再走同一套 `binding_verdict` + `verify_target` 投递闸（归档窗、受保护工作区与未确认投递仍严格拦截），并修正 0 步空窗 `row["last"]` 口径防止 F3 排序泄漏。
+  - `tools/ask_card.py`：`create_conversation()` 与 `porta_groups()` 优先走 `porta_adapter.build_transport_client()`（直连优先、Porta 回退），新建窗自动绑定对应 `projectId`。
+- **三端隐患排查与规则同步**：
+  - `tools/send_codex.py`：`_resolve_from_addr()` 补充自动识别 `ANTIGRAVITY_CONVERSATION_ID` 环境变量。
+  - `rules/core.md` 与 `docs/gate-coverage.md`：补充 Windows `.cmd` 下含 `|` 回程地址优先走 `KIT_FROM_ADDR` 环境变量、Antigravity 新建窗 `projectId` 归属与单窗回查说明。
+- **离线测试补齐**：扩展 `tests/test_antigravity_direct.py` 与 `tests/test_porta_adapter.py`，覆盖 105 条老会话＋0 步新窗不截断、`CreateConversation` 绑定 `projectId`、详情有新窗但摘要漏项时的确认放行 / 归档拦截 / 未确认拦截及 F3 口径。
+
 ## 0.11.0（2026-12-10）
 
 - **插入式对话三端语义适配**：

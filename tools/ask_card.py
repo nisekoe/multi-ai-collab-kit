@@ -154,9 +154,25 @@ def new_window_option(workspace_uri: str) -> dict:
     }
 
 
-def create_conversation(workspace_uri: str) -> str:
-    """按工作区新建一个 Porta 会话，返回 cascadeId。"""
-    data = _porta_post("/api/conversations", {"workspaceFolderAbsoluteUri": workspace_uri})
+def create_conversation(workspace_uri: str, *, project_id: str = "", title: str = "") -> str:
+    """按工作区新建 Antigravity 会话：优先走直连官方 CreateConversation 绑定 projectId，回退 Porta。"""
+    try:
+        import porta_adapter  # noqa: WPS433
+
+        client = porta_adapter.build_transport_client()
+        if hasattr(client, "create_conversation"):
+            data = client.create_conversation(workspace_uri, project_id=project_id, title=title)
+            conv_id = str((data or {}).get("cascadeId") or "").strip()
+            if conv_id:
+                return conv_id
+    except Exception:
+        pass
+    payload: dict = {"workspaceFolderAbsoluteUri": workspace_uri}
+    if project_id:
+        payload["projectId"] = project_id
+    if title:
+        payload["title"] = title
+    data = _porta_post("/api/conversations", payload)
     conv_id = str(data.get("cascadeId") or "")
     if not conv_id:
         raise ValueError("Porta 没有返回 cascadeId")
@@ -186,7 +202,16 @@ def _project_titles() -> dict:
 
 
 def porta_groups(limit_each: int = 6, *, binding: str = "") -> list[dict]:
-    summaries = _porta_get("/api/conversations", timeout=30).get("trajectorySummaries")
+    summaries = None
+    try:
+        import porta_adapter  # noqa: WPS433
+
+        client = porta_adapter.build_transport_client()
+        summaries = (client.get_conversations() or {}).get("trajectorySummaries")
+    except Exception:
+        summaries = None
+    if not isinstance(summaries, dict):
+        summaries = _porta_get("/api/conversations", timeout=30).get("trajectorySummaries")
     if not isinstance(summaries, dict):
         raise ValueError("Porta 没有返回对话清单")
     titles = _project_titles()
