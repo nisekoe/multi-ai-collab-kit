@@ -28,9 +28,41 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 KIT = "multi-ai-collab-kit"
-EXCLUDE_DIRS = {".git", "__pycache__", "dist", ".pytest_cache"}
+EXCLUDE_DIRS = {".git", "__pycache__", "dist", ".pytest_cache", ".hand", "build", ".venv", "node_modules"}
+FORBIDDEN_RUNTIME_PARTS = {".hand", "audit", "snapshots", "trash", "_local", "transcripts"}
+FORBIDDEN_RUNTIME_NAMES = {
+    "tokens.json",
+    "launcher.pid.json",
+    "tunnel_url.txt",
+    "http_debug.jsonl",
+    "session_id.txt",
+    "sessions.json",
+    "live_state.json",
+    "auto_approve_audit.jsonl",
+}
+FORBIDDEN_RUNTIME_SUFFIXES = (".pid", ".pid.json", ".log")
 # A ZIP cannot contain a manifest with the SHA-256 of that same ZIP.
 MANIFEST_NAME = "kit-manifest.json"
+
+
+def validate_release_files(files: list[Path]) -> None:
+    """打包前安全门禁：拒收任何运行态审计流水、快照、回收站、PID、日志或实机凭据。"""
+    bad: list[str] = []
+    for p in files:
+        rel = p.relative_to(REPO)
+        posix = rel.as_posix()
+        parts_lower = {part.lower() for part in rel.parts}
+        name_lower = rel.name.lower()
+        if parts_lower & FORBIDDEN_RUNTIME_PARTS:
+            bad.append(f"{posix}（运行态目录）")
+            continue
+        if name_lower in FORBIDDEN_RUNTIME_NAMES or name_lower.endswith(FORBIDDEN_RUNTIME_SUFFIXES):
+            bad.append(f"{posix}（运行态文件）")
+            continue
+        if posix == "tools/local_mcp_bridge/config.json":
+            bad.append(f"{posix}（实机 MCP 配置，仅允许打包 config.example.json）")
+    if bad:
+        raise SystemExit("打包安全门禁拒收运行态/敏感文件：\n  - " + "\n  - ".join(bad))
 
 
 def tracked_files() -> list[Path]:
@@ -46,6 +78,7 @@ def tracked_files() -> list[Path]:
         if path.is_symlink() or not path.is_file():
             raise SystemExit(f"无法打包跟踪文件：{name}")
         files.append(path)
+    validate_release_files(files)
     return files
 
 

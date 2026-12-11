@@ -32,17 +32,17 @@ ok(not picker._workspace_allowed(("codex", "local", "t1"), "file:///X:/protected
 ok(picker._workspace_allowed(("codex", "local", "t1"), "X:/other/y"), "non-protected allowed")
 
 print("=== gather dedup (mocked legs) ===")
-cp = wp.UnifiedCandidate(leg="porta", hostId="antigravity", id="conv1", title="P")
+cp = wp.UnifiedCandidate(leg="antigravity", hostId="antigravity", id="conv1", title="P")
 cc = wp.UnifiedCandidate(leg="codex", hostId="local", id="t1", title="C")
 with mock.patch.object(picker, "enumerate_codex", return_value=([cc, cc], False, "")), \
-     mock.patch.object(picker, "enumerate_porta", return_value=([cp], False, "", "antigravity")), \
+     mock.patch.object(picker, "enumerate_antigravity", return_value=([cp], False, "", "antigravity")), \
      mock.patch.object(picker, "enumerate_harbor", return_value=([], False, "deferred")):
     g = picker.gather()
     ok(len(g) == 2, "gather dedups by (leg,hostId,id)")
     code, payload = picker.pick(keyword="P")
     ok(code == wp.EXIT_OK and payload.id == "conv1", "pick keyword through orchestrator")
 
-print("=== dispatch routing (dry_run, mocked porta) ===")
+print("=== dispatch routing (dry_run, mocked antigravity) ===")
 ccx = wp.UnifiedCandidate(leg="codex", hostId="local", id="t1", title="C", cwd="F:/x")
 keyx = ("codex", "local", "t1")
 snap_ok = mock.Mock(threads={keyx: {"cwd": "F:/x"}})
@@ -88,10 +88,10 @@ if __name__ == "__main__":
     ok(picker._workspace_allowed(("codex", "local", "t1"), "X:/protected-workspace/y") == cxa.default_workspace_allowed(("codex", "local", "t1"), "X:/protected-workspace/y"), "picker 与 adapter 共享同一工作区授权")
     code, info = picker.dispatch(wp.UnifiedCandidate(leg="harbor", hostId="h", id="s1"), "hi", dry_run=True)
     ok(info["leg"] == "harbor" and "--session" in info["route"], "harbor routes to reach_dsh --session")
-    with mock.patch("porta_adapter.PortaAdapter.deliver", return_value=(0, {"ok": True, "dry_run": True})) as md:
+    with mock.patch("antigravity_adapter.AntigravityAdapter.deliver", return_value=(0, {"ok": True, "dry_run": True})) as md:
         code, info = picker.dispatch(cp, "hi", peer_agent="desktop_bot", dry_run=True)
-        ok(code == 0 and md.call_args.args[0] == "conv1", "porta dispatch calls adapter.deliver(conv_id)")
-        ok(md.call_args.kwargs.get("dry_run") is True, "porta dry_run forwarded")
+        ok(code == 0 and md.call_args.args[0] == "conv1", "antigravity dispatch calls adapter.deliver(conv_id)")
+        ok(md.call_args.kwargs.get("dry_run") is True, "antigravity dry_run forwarded")
     code, info = picker.dispatch(wp.UnifiedCandidate(leg="mars", hostId="h", id="x"), "hi")
     ok(code == wp.EXIT_ENV and info["reason"] == "unknown_leg", "unknown leg -> env error")
 

@@ -106,20 +106,11 @@ def choose(options: list[dict], timeout: float = 300.0) -> str | None:
     return selected["id"] if selected is not None else None
 
 
-def _porta_get(path: str, timeout: float) -> dict:
-    opener = build_opener(ProxyHandler({}))
-    with opener.open(f"http://127.0.0.1:3170{path}", timeout=timeout) as response:
-        result = json.load(response)
-    if not isinstance(result, dict):
-        raise ValueError("Porta 返回了无法识别的结果")
-    return result
-
-
 NEW_ID = "__new__"
 
 
 def _default_new_workspace() -> str:
-    env_ws = (os.environ.get("PORTA_NEW_WORKSPACE") or "").strip()
+    env_ws = (os.environ.get("ANTIGRAVITY_NEW_WORKSPACE") or "").strip()
     if env_ws:
         return env_ws
     try:
@@ -127,21 +118,6 @@ def _default_new_workspace() -> str:
         return root.resolve().as_uri()
     except (paths.RootError, OSError):
         return Path.cwd().resolve().as_uri()
-
-
-def _porta_post(path: str, obj: dict, timeout: float = 30.0) -> dict:
-    opener = build_opener(ProxyHandler({}))
-    req = Request(
-        f"http://127.0.0.1:3170{path}",
-        data=json.dumps(obj).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-        method="POST",
-    )
-    with opener.open(req, timeout=timeout) as response:
-        result = json.load(response)
-    if not isinstance(result, dict):
-        raise ValueError("Porta 创建窗口返回了无法识别的结果")
-    return result
 
 
 def new_window_option(workspace_uri: str) -> dict:
@@ -155,42 +131,19 @@ def new_window_option(workspace_uri: str) -> dict:
 
 
 def create_conversation(workspace_uri: str, *, project_id: str = "", title: str = "") -> str:
-    """按工作区新建 Antigravity 会话：优先走直连官方 CreateConversation 绑定 projectId，回退 Porta。"""
-    try:
-        import porta_adapter  # noqa: WPS433
+    """按工作区新建会话，并保留对应项目归属。"""
+    import antigravity_adapter
 
-        client = porta_adapter.build_transport_client()
-        if hasattr(client, "create_conversation"):
-            data = client.create_conversation(workspace_uri, project_id=project_id, title=title)
-            conv_id = str((data or {}).get("cascadeId") or "").strip()
-            if conv_id:
-                return conv_id
-    except Exception:
-        pass
-    payload: dict = {"workspaceFolderAbsoluteUri": workspace_uri}
-    if project_id:
-        payload["projectId"] = project_id
-    if title:
-        payload["title"] = title
-    data = _porta_post("/api/conversations", payload)
-    conv_id = str(data.get("cascadeId") or "")
+    client = antigravity_adapter.build_transport_client()
+    data = client.create_conversation(workspace_uri, project_id=project_id, title=title)
+    conv_id = str((data or {}).get("cascadeId") or "").strip()
     if not conv_id:
-        raise ValueError("Porta 没有返回 cascadeId")
+        raise ValueError("Antigravity 没有返回 cascadeId")
     return conv_id
 
 
 def _project_titles() -> dict:
-    try:
-        projects = _porta_get("/api/projects", timeout=10)
-    except (OSError, ValueError):
-        projects = {}
     titles: dict[str, str] = {}
-    for project in (projects.get("projects") or projects.get("items") or []):
-        if isinstance(project, dict):
-            key = project.get("id") or project.get("projectId")
-            name = project.get("name") or project.get("title")
-            if key and name:
-                titles[str(key)] = str(name)
     for path in (Path.home() / ".gemini" / "config" / "projects").glob("*.json"):
         try:
             project = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -201,19 +154,13 @@ def _project_titles() -> dict:
     return titles
 
 
-def porta_groups(limit_each: int = 6, *, binding: str = "") -> list[dict]:
-    summaries = None
-    try:
-        import porta_adapter  # noqa: WPS433
+def antigravity_groups(limit_each: int = 6, *, binding: str = "") -> list[dict]:
+    import antigravity_adapter
 
-        client = porta_adapter.build_transport_client()
-        summaries = (client.get_conversations() or {}).get("trajectorySummaries")
-    except Exception:
-        summaries = None
+    client = antigravity_adapter.build_transport_client()
+    summaries = (client.get_conversations() or {}).get("trajectorySummaries")
     if not isinstance(summaries, dict):
-        summaries = _porta_get("/api/conversations", timeout=30).get("trajectorySummaries")
-    if not isinstance(summaries, dict):
-        raise ValueError("Porta 没有返回对话清单")
+        raise ValueError("Antigravity 没有返回对话清单")
     titles = _project_titles()
     outside = "outside-of-project"
     newest = datetime.now(timezone.utc)
@@ -274,8 +221,8 @@ def porta_groups(limit_each: int = 6, *, binding: str = "") -> list[dict]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="向宿主卡片服务请求 Porta 选窗（可选一步直投）")
-    parser.add_argument("--from-porta", required=True, action="store_true")
+    parser = argparse.ArgumentParser(description="向宿主卡片服务请求 Antigravity 选窗（可选一步直投）")
+    parser.add_argument("--from-antigravity", required=True, action="store_true")
     parser.add_argument("--binding", default="")
     parser.add_argument("--title", default="选择对话窗口")
     parser.add_argument("--asker", default="assistant")
@@ -286,13 +233,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from-addr", default="", help="回程地址（配合 --send-file/--send-text）")
     parser.add_argument("--no-wait", action="store_true", help="投递后不等待对方回复")
     parser.add_argument("--new-workspace", default="",
-                        help="卡片里「新建窗口」用的工作区 URI（默认取 PORTA_NEW_WORKSPACE / 已配置工作根 / 当前目录）")
+                        help="卡片里「新建窗口」用的工作区 URI（默认取 ANTIGRAVITY_NEW_WORKSPACE / 已配置工作根 / 当前目录）")
     parser.add_argument("--no-new", action="store_true",
                         help="卡片里不给「新建窗口」选项（默认提供，三端统一）")
     args = parser.parse_args(argv)
     new_workspace = args.new_workspace.strip() or _default_new_workspace()
     try:
-        groups = porta_groups(binding=args.binding)
+        groups = antigravity_groups(binding=args.binding)
         if not args.no_new:
             groups = [{"title": "新建窗口", "kind": "action",
                        "options": [new_window_option(new_workspace)]}] + groups
@@ -300,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
             print("没有候选，不出卡。", file=sys.stderr)
             return 3
         selected = choose_from_groups(groups, args.timeout, title=args.title, asker=args.asker)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"无法完成选窗：{exc}", file=sys.stderr)
         return 5
     if selected is None:
@@ -309,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     if target == NEW_ID:
         try:
             target = create_conversation(new_workspace)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             print(f"新建窗口失败：{exc}", file=sys.stderr)
             return 5
     flat = [item for group in groups for item in group["options"]]
@@ -320,8 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.send_file:
         body = Path(args.send_file).read_text(encoding="utf-8-sig")
     if body.strip():
-        import porta_adapter
-        adapter = porta_adapter.PortaAdapter()
+        import antigravity_adapter
+        adapter = antigravity_adapter.AntigravityAdapter()
         code, info = adapter.deliver(
             target,
             body,

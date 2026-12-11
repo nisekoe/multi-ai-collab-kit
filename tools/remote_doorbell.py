@@ -5,7 +5,7 @@
 Watches `<storage_root>/<handoff_namespace>/outbox/` for plain-text `.md` outputs:
 - Task replies (`outbox/<task_id>/<rev>/*.md`): only registered `belled` latest
   revisions with `auto_wake is True` are woken automatically, routing strictly by
-  `(task_id, rev, trace_id)` -> `origin_addr` (Porta / Codex / DSH) or DSH fallback.
+  `(task_id, rev, trace_id)` -> `origin_addr` (Antigravity / Codex / DSH) or DSH fallback.
 - Proactive remote dispatches (`outbox/_direct/*.md`): never auto-wake unattended;
   pops a 3-leg desktop picker card (Codex / Antigravity / DSH / Defer to queue)
   with independent daily/interval rate limits and allowlisted `reply_mode` hint.
@@ -194,9 +194,9 @@ class RemoteDoorbell:
         now_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
         wake_dsh_fn: Callable[[str, str, str], tuple[str, str]] | None = None,
-        wake_porta_fn: Callable[[str, str, bool], tuple[str, str]] | None = None,
+        wake_antigravity_fn: Callable[[str, str, bool], tuple[str, str]] | None = None,
         wake_codex_fn: Callable[[str, str], tuple[str, str]] | None = None,
-        resolve_porta_fn: Callable[[str], dict[str, Any]] | None = None,
+        resolve_antigravity_fn: Callable[[str], dict[str, Any]] | None = None,
         resolve_codex_fn: Callable[[str], dict[str, Any]] | None = None,
         resolve_dsh_fn: Callable[[str], dict[str, Any]] | None = None,
         build_direct_groups_fn: Callable[[str], list[dict[str, Any]]] | None = None,
@@ -221,9 +221,9 @@ class RemoteDoorbell:
         self._now = now_fn
         self._sleep = sleep_fn
         self._wake_dsh_fn = wake_dsh_fn
-        self._wake_porta_fn = wake_porta_fn
+        self._wake_antigravity_fn = wake_antigravity_fn
         self._wake_codex_fn = wake_codex_fn
-        self._resolve_porta_fn = resolve_porta_fn
+        self._resolve_antigravity_fn = resolve_antigravity_fn
         self._resolve_codex_fn = resolve_codex_fn
         self._resolve_dsh_fn = resolve_dsh_fn
         self._build_direct_groups_fn = build_direct_groups_fn
@@ -390,28 +390,28 @@ class RemoteDoorbell:
                 return f"dsh|local|{legacy_sid}"
         return ""
 
-    def _resolve_porta(self, conv_id: str) -> dict[str, Any]:
-        if self._resolve_porta_fn is not None:
-            return self._resolve_porta_fn(conv_id)
+    def _resolve_antigravity(self, conv_id: str) -> dict[str, Any]:
+        if self._resolve_antigravity_fn is not None:
+            return self._resolve_antigravity_fn(conv_id)
         try:
-            import porta_adapter  # noqa: E402
+            import antigravity_adapter  # noqa: E402
 
-            adapter = porta_adapter.PortaAdapter()
+            adapter = antigravity_adapter.AntigravityAdapter()
             er = adapter.enumerate()
-            vr = adapter.verify_target(conv_id, er, allow_running=False, force_busy=False)
+            vr = adapter.verify_target(conv_id, er)  # 忙态默认放行
             if vr.ok:
                 return {
                     "ok": True,
-                    "leg": "porta",
-                    "sessionId": f"porta|{getattr(vr.candidate, 'hostId', 'antigravity')}|{conv_id}",
+                    "leg": "antigravity",
+                    "sessionId": f"antigravity|{getattr(vr.candidate, 'hostId', 'antigravity')}|{conv_id}",
                     "convId": conv_id,
-                    "basis": ["origin_addr_porta"],
+                    "basis": ["origin_addr_antigravity"],
                 }
             if getattr(vr, "code", None) == 7:
-                return {"ok": False, "error": "porta_busy", "retryable": True}
-            return {"ok": False, "error": f"porta:{getattr(vr, 'reason', '') or 'unavailable'}"}
+                return {"ok": False, "error": "antigravity_busy", "retryable": True}
+            return {"ok": False, "error": f"antigravity:{getattr(vr, 'reason', '') or 'unavailable'}"}
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"porta_error:{type(exc).__name__}"}
+            return {"ok": False, "error": f"antigravity_error:{type(exc).__name__}"}
 
     def _resolve_codex(self, thread_id: str) -> dict[str, Any]:
         if self._resolve_codex_fn is not None:
@@ -467,8 +467,8 @@ class RemoteDoorbell:
             if not parsed:
                 return {"ok": False, "error": f"invalid_origin_addr:{addr}"}
             leg, _host, target_id = parsed
-            if leg == "porta":
-                return self._resolve_porta(target_id)
+            if leg == "antigravity":
+                return self._resolve_antigravity(target_id)
             if leg == "codex":
                 return self._resolve_codex(target_id)
             if leg == "dsh":
@@ -659,29 +659,29 @@ class RemoteDoorbell:
         self._intent_finish(msg_id, "unknown", detail, dry_run=dry_run)
         return "unknown", detail
 
-    def wake_porta(
+    def wake_antigravity(
         self,
         target_key: str,
         conv_id: str,
         items: Sequence[Delivery],
         *,
         dry_run: bool,
-        force_busy: bool = False,
+        force_busy: bool = True,
     ) -> tuple[str, str]:
         msg_id = self._new_msg_id()
         self._intent_begin(msg_id, target_key, items, dry_run=dry_run)
         body = self.compose_body(items)
-        if self._wake_porta_fn is not None:
+        if self._wake_antigravity_fn is not None:
             try:
-                status, detail = self._wake_porta_fn(conv_id, body, force_busy)
+                status, detail = self._wake_antigravity_fn(conv_id, body, force_busy)
             except Exception as exc:  # noqa: BLE001
                 status, detail = "unknown", str(exc)
             self._intent_finish(msg_id, status, detail, dry_run=dry_run)
             return status, detail
         try:
-            import porta_adapter  # noqa: E402
+            import antigravity_adapter  # noqa: E402
 
-            code, info = porta_adapter.PortaAdapter().deliver(
+            code, info = antigravity_adapter.AntigravityAdapter().deliver(
                 conv_id,
                 body,
                 peer_agent=self.remote_agent,
@@ -689,17 +689,29 @@ class RemoteDoorbell:
                 confirmed_by="origin_addr",
                 confirmed_basis="remote_doorbell",
                 wait_for_reply=False,
+                allow_running=force_busy,
                 force_busy=force_busy,
                 from_addr=f"drive|{self.remote_agent}|remote-doorbell",
             )
         except Exception as exc:  # noqa: BLE001
-            detail = f"porta_error:{type(exc).__name__}:{exc}"
+            detail = f"antigravity_error:{type(exc).__name__}:{exc}"
             self._intent_finish(msg_id, "unknown", detail, dry_run=dry_run)
             return "unknown", detail
-        if code == 0 or (isinstance(info, dict) and info.get("ok")):
-            self._intent_finish(msg_id, "queued", "", dry_run=dry_run)
-            return "queued", ""
-        detail = str((info or {}).get("reason") or (info or {}).get("detail") or f"porta_exit={code}")
+        info_dict = info if isinstance(info, dict) else {}
+        rec_status = str(info_dict.get("status") or "").strip().lower()
+        detail = str(info_dict.get("reason") or info_dict.get("detail") or f"antigravity_exit={code}")
+        if code == 0 or info_dict.get("ok"):
+            final_status = "consumed" if rec_status == "consumed" else "queued"
+            final_detail = "" if final_status == "consumed" else (str(info_dict.get("reason") or ""))
+            self._intent_finish(msg_id, final_status, final_detail, dry_run=dry_run)
+            return final_status, final_detail
+        if rec_status == "queued":
+            # HTTP 2xx 已被服务端受理但观察窗未见落盘，严禁视作未投重复唤醒
+            self._intent_finish(msg_id, "queued", detail, dry_run=dry_run)
+            return "queued", detail
+        if rec_status == "refused":
+            self._intent_finish(msg_id, "refused", detail, dry_run=dry_run)
+            return "refused", detail
         self._intent_finish(msg_id, "unknown", detail, dry_run=dry_run)
         return "unknown", detail
 
@@ -788,9 +800,9 @@ class RemoteDoorbell:
         try:
             import ask_card  # noqa: E402
 
-            porta_opts: list[dict[str, Any]] = []
+            antigravity_opts: list[dict[str, Any]] = []
             seen_cids: set[str] = set()
-            for grp in ask_card.porta_groups(limit_each=4):
+            for grp in ask_card.antigravity_groups(limit_each=4):
                 g_title = str(grp.get("title") or "").strip()
                 for opt in grp.get("options") or []:
                     cid = str(opt.get("id") or "").strip()
@@ -800,20 +812,20 @@ class RemoteDoorbell:
                     desc = str(opt.get("description") or "").strip()
                     if g_title:
                         desc = f"{g_title} · {desc}" if desc else g_title
-                    porta_opts.append({
-                        "id": f"porta|antigravity|{cid}",
+                    antigravity_opts.append({
+                        "id": f"antigravity|antigravity|{cid}",
                         "label": str(opt.get("label") or cid[:12]),
                         "description": desc,
-                        "tags": ["Porta"] + [str(t) for t in (opt.get("tags") or [])[:1]],
-                        "leg": "porta",
+                        "tags": ["Antigravity"] + [str(t) for t in (opt.get("tags") or [])[:1]],
+                        "leg": "antigravity",
                         "target_id": cid,
                     })
-                    if len(porta_opts) >= 8:
+                    if len(antigravity_opts) >= 8:
                         break
-                if len(porta_opts) >= 8:
+                if len(antigravity_opts) >= 8:
                     break
-            if porta_opts:
-                by_leg["porta"] = {"title": "Antigravity (Porta) 活跃窗口", "kind": "session", "options": porta_opts}
+            if antigravity_opts:
+                by_leg["antigravity"] = {"title": "Antigravity 活跃窗口", "kind": "session", "options": antigravity_opts}
         except Exception:  # noqa: BLE001
             pass
 
@@ -844,13 +856,12 @@ class RemoteDoorbell:
             pass
 
         alias = {
-            "codex": ("codex", "porta", "dsh"),
-            "gpt": ("codex", "porta", "dsh"),
-            "porta": ("porta", "codex", "dsh"),
-            "antigravity": ("porta", "codex", "dsh"),
-            "dsh": ("dsh", "codex", "porta"),
+            "codex": ("codex", "antigravity", "dsh"),
+            "gpt": ("codex", "antigravity", "dsh"),
+            "antigravity": ("antigravity", "codex", "dsh"),
+            "dsh": ("dsh", "codex", "antigravity"),
         }
-        order = alias.get((suggest_target or "").strip().lower(), ("codex", "porta", "dsh"))
+        order = alias.get((suggest_target or "").strip().lower(), ("codex", "antigravity", "dsh"))
         groups = [by_leg[k] for k in order if k in by_leg]
         groups.append({
             "title": "暂不唤醒",
@@ -908,7 +919,7 @@ class RemoteDoorbell:
             picked = self.choose_direct_card(groups, card_title, card_subtitle, 90.0)
         except Exception:  # noqa: BLE001
             picked = None
-        if not picked or picked.get("id") == "__queue__" or picked.get("leg") not in {"dsh", "porta", "codex"}:
+        if not picked or picked.get("id") == "__queue__" or picked.get("leg") not in {"dsh", "antigravity", "codex"}:
             reason = "direct_deferred" if (picked and picked.get("id") == "__queue__") else "direct_timeout"
             if self.queue_item(d, reason, dry_run=dry_run):
                 counts["queued"] += 1
@@ -919,8 +930,8 @@ class RemoteDoorbell:
         target_key = str(picked.get("id") or target_id)
         if leg == "dsh":
             status, detail = self.wake_dsh(target_key, target_id, [d], dry_run=dry_run)
-        elif leg == "porta":
-            status, detail = self.wake_porta(target_key, target_id, [d], dry_run=dry_run, force_busy=True)
+        elif leg == "antigravity":
+            status, detail = self.wake_antigravity(target_key, target_id, [d], dry_run=dry_run, force_busy=True)
         else:
             status, detail = self.wake_codex(target_key, target_id, [d], dry_run=dry_run)
 
@@ -937,7 +948,7 @@ class RemoteDoorbell:
             },
             dry_run=dry_run,
         )
-        if status == "queued":
+        if status in ("queued", "consumed"):
             counts["woke"] += 1
         else:
             counts["failed"] += 1
@@ -1049,15 +1060,15 @@ class RemoteDoorbell:
                 continue
             info = group_targets.get(sid) or {}
             leg = info.get("leg")
-            if leg == "porta":
-                status, detail = self.wake_porta(sid, str(info.get("convId") or ""), items, dry_run=False)
+            if leg == "antigravity":
+                status, detail = self.wake_antigravity(sid, str(info.get("convId") or ""), items, dry_run=False)
             elif leg == "codex":
                 status, detail = self.wake_codex(sid, str(info.get("threadId") or ""), items, dry_run=False)
             else:
                 status, detail = self.wake_dsh(sid, str(info.get("dshId") or sid), items, dry_run=False)
             for d in items:
                 seen[d.logical_key] = {"sha256": d.sha256, "path": str(d.path), "status": status, "at": _now_text(self._now)}
-                if status == "queued":
+                if status in ("queued", "consumed"):
                     counts["woke"] += 1
                 else:
                     counts["failed"] += 1

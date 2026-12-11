@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""window_picker.py — Unified window picker across three legs (harbor / codex / Porta).
+"""window_picker.py — Unified window picker across three legs (harbor / codex / Antigravity).
 
-Design: 内部设计文档（略） (three-party: review_bot Porta / GPT codex / desktop_bot harbor+arch).
+Design: 内部设计文档（略） (three-party: review_bot Antigravity / GPT codex / desktop_bot harbor+arch).
 Core invariant: NEVER guess. Unique qualified target -> deliver; multiple -> human pick
 (keyword / scrollable card); zero -> no_target. All entries reuse verify_target.
 
 Leg-agnostic core: UnifiedCandidate model, unified exit codes, verify_target,
 deterministic keyword matching, select orchestrator. Per-leg adapters plug in via
-the Adapter protocol; concrete impls integrated from GPT (codex) / review_bot (Porta) drafts.
+the Adapter protocol; concrete impls integrated from GPT (codex) / review_bot (Antigravity) drafts.
 
 License: MIT (mechanism layer). Status: foundation v0.1, adapters pending integration.
 """
@@ -156,7 +156,7 @@ GROUP_HDR_SESSION = "〔会话区〕"
 
 
 def group_of(c: UnifiedCandidate) -> tuple:
-    """镜像平台原生分组：有 projectName 归项目区（如 Porta「demo-alpha」），否则独立会话区。
+    """镜像平台原生分组：有 projectName 归项目区（如 Antigravity「demo-alpha」），否则独立会话区。
     codex/harbor 原生分组待 peer 核实，暂统一会话区（不臆测）。"""
     proj = (c.meta.get("projectName") or "").strip()
     return ("项目", proj) if proj else ("会话", "")

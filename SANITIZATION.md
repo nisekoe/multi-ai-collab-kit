@@ -4,9 +4,11 @@
 
 ## 一、包含什么
 
-- **核心寻根与安全机制**：`init_hub.py`、`paths.py`、`safe_write.py`、`init_rules.py`、`origin_envelope.py`、`msg_envelope.py`、`receipt_tri.py`、`make_release.py`。
-- **可视化选窗与三端桥接**：`card_service.py`、`ask_card.py`、`ensure_card_service.py`、`picker.py`、`window_picker.py`、`send_codex.py`、`reach_gpt.py`、`codex_picker_adapter.py`、`route_policy.py`、`porta_adapter.py`、`reach_dsh.py`、`channel_params.py`、`session_identity.py`、`delivery_receipt.py`、`plugins/dsh-plugin-harbor/`。
-- **开箱即用模板与测试**：`templates/`（最小通用模板：`AGENTS.md`、`通道.json`、`cordis.patch.yml`、`.archive-root.json`）、`examples/`（中性虚构示例 `planner_bot / review_bot / coder_bot`）、`tests/` 隔离离线单测。
+- **Hub 治理与 MAR 规则同步**：`init_hub.py`（`minimal/full`）、`tools/mar.py`、`tools/mar_core.py`、`bin/mar.cmd`、`tools/onboard_platform.py`、`templates/hub_mar/`、`templates/AI-BOOTSTRAP.md`、`templates/role-profile.example.md`。
+- **核心寻根与安全机制**：`paths.py`、`safe_write.py`、`init_rules.py`、`origin_envelope.py`、`msg_envelope.py`、`receipt_tri.py`、`make_release.py`。
+- **统一投递门面、可视化选窗与多端桥接**：`collab_send.py`、`card_service.py`、`ask_card.py`、`ensure_card_service.py`、`service_ensure.py`、`picker.py`、`window_picker.py`、`send_codex.py`、`codex_direct.py`、`codex_draft.py`、`reach_gpt.py`、`codex_picker_adapter.py`、`route_policy.py`、`antigravity_direct.py`、`antigravity_adapter.py`、`reach_dsh.py`、`dsh_draft.py`、`channel_params.py`、`session_identity.py`、`delivery_receipt.py`、`remote_bridge.py`、`remote_doorbell.py`、`context_pack.py`、`plugins/dsh-plugin-harbor/`。
+- **云端网页 AI 实时打通套件（彻底脱敏参数化）**：`tools/browser_bridge_server.py`、`tools/browser_bridge_cli.py`、`extensions/web-ai-bridge/`、`tools/local_mcp_bridge/`（含 `cf_worker/`）、`extras/second-desktop/`（纯文本配置与体检脚本＋操作指引；第三方 SuperRDP2 二进制不入 Git 历史，另附上游来源与可选独立压缩包）。
+- **开箱即用模板与测试**：`templates/`、`examples/`（中性虚构示例）、`tests/` 全量隔离离线单测。
 
 ## 二、不包含什么（隐私硬门，零容忍）
 

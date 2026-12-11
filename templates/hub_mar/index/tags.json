@@ -1,0 +1,19 @@
+{
+  "rules:交付确认": {
+    "pack": "closeout",
+    "scenes": [
+      "交付",
+      "记账",
+      "收工"
+    ],
+    "status": "现行"
+  },
+  "tools:demo_echo": {
+    "pack": "lookup",
+    "scenes": [
+      "演示",
+      "回显"
+    ],
+    "status": "示例"
+  }
+}

@@ -1,0 +1,16 @@
+name = "my-local-hub-mcp"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+
+[durable_objects]
+bindings = [
+  { name = "BRIDGE", class_name = "HubMcpBridge" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["HubMcpBridge"]
+
+# 可选：自定义 Durable Object 实例名（未设置时默认 "hub-mcp-v1"）
+# [vars]
+# BRIDGE_INSTANCE_ID = "my-hub-v1"

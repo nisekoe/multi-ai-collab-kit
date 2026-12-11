@@ -10,6 +10,16 @@
       "task_name": "MultiAICollab-CardService",
       "requires_interactive_desktop": true,
       "wait_seconds": 8.0
+    },
+    "browser_bridge": {
+      "label": "云端网页 AI 浏览器桥接队列服务",
+      "host": "127.0.0.1",
+      "port": 8796,
+      "health_url": "http://127.0.0.1:8796/health",
+      "fallback_url": "http://127.0.0.1:8796/sessions",
+      "task_name": "MultiAICollab-BrowserBridge",
+      "requires_interactive_desktop": false,
+      "wait_seconds": 6.0
     }
   }
 }

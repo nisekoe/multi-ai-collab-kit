@@ -1,5 +1,31 @@
 # 变更记录
 
+## 1.0.1（2026-12-11）
+
+> 合并原 `1.0.0` 双仓合体候选与全部实机盲测、多轮安全审计加固，跳过未对外发布的 `1.0.0` 直接以 `1.0.1` 正式定版。
+
+- **双仓合体：Hub 核心治理框架（MAR）与多端互联协作包正式整合**：
+  - 将原 `multi-ai-rules` 核心引擎（`tools/mar.py`、`tools/mar_core.py`、`bin/mar.cmd`、`templates/hub_mar/`、`docs/mar-design.md`）无缝并入本仓，支持自动定位已绑定 Hub 的 `mar/` 目录。
+  - 升级 `init_hub.py`：保留默认 `--profile minimal` 100% 向后兼容，新增 `--profile full` 一键部署完整 Hub 核心区（`mar/`、`archive/`、`ledger/`、`roles/`），自动将本机 `KIT_ROOT`/`HUB_ROOT` 绝对路径渲染进 `AI-BOOTSTRAP.md` 与 `mar/local/hosts.json` 消除新环境路径断层；`AI-BOOTSTRAP.md` 与 `SETUP.md` 补齐 Step 0 基底工具零基础自检（`winget` 引导）、已实测 4 端清单（桌面端 DSH / IDE Antigravity / Codex 桌面端 / 网页版 Gemini）及首次双端连通闭环；新增 [Hub 核心区极速部署与 AI 引导迁移指南](docs/hub-bootstrap-and-migration.md)。
+- **纳入新平台标准工作流与脚手架**：
+  - 新增 `tools/onboard_platform.py`、`templates/role-profile.example.md` 与 [新平台标准 7 步接入工作流](docs/new-platform-onboarding.md)，一条命令自动建平行工作区、带 `PROTECTED` 保护段与 `MAR` 注入槽的角色卡、自动注册 `mar/local/hosts.json` 并生成首次握手验收清单。
+- **跨平台互联架构收口（薄统一门面＋独立平台适配器）与全平台备选方案手册**：
+  - 新增 `tools/collab_send.py` 统一投递门面（路由 `dsh / codex / antigravity / browser / remote`，统一 `--from-agent` 幂等 `ORIGIN`、UTF-8 `--file`、`--dry-run` 与 `KIT_FROM_ADDR` 防管道符截断，底层透传各平台适配器退出码与回执）；完成前期遗留 Porta 下线清理并全面收敛至 `antigravity_adapter.py` 纯 Python 直连。
+  - 新增 [跨平台互联架构评判与全平台备选方案手册](docs/platform-interconnect-architecture.md)，完整梳理脚本分层取舍及 GPT/Codex 等特殊场景主备方案。
+- **云端网页 AI 实时打通全案（Super-MCP ＋ 浏览器桥接 ＋ Windows 第二桌面）**：
+  - 新增脱敏参数化 **浏览器桥接套件**（`tools/browser_bridge_server.py`、`tools/browser_bridge_cli.py`、`tools/browser_transcript_store.py`、`extensions/web-ai-bridge/`、`templates/browser-bridge.example.json`）：仅监听回环地址、强令牌 fail-closed 鉴权（新增留档与状态端点无条件强制令牌，不受旧版免令牌参数豁免）、CORS 收窄至扩展源、`target_required` 防盲投、`task_id ↔ 永久网址` 自动绑定、保信封头正文单行压缩（`--keep-lines` 可选，扩展侧逐行写入 Quill 防丢正文）、向上语义 DOM 硬自检（模式/模型/MCP 芯片不达标即中止）、只读探针 `--inspect`、远程热重载 `--reload-ext`、**1:1 实时对话留档与只读排障状态面板**（`/transcript`、`/transcripts`、`/live-state`、`--live-state`、`--list-transcripts`，工具授权保持人工确认）。单桌面后台独立窗口（不最小化＋防遮挡参数＋永不休眠）已实测跑通，第二桌面降级为进阶可选。
+  - 新增脱敏参数化 **本地 Super-MCP 套件**（`tools/local_mcp_bridge/`，含 `cf_worker/`）：零 npm 依赖 Streamable HTTP + OAuth 2.1（PKCE `S256`），默认关闭 `allowAllLocalDrives`、`allowShellExec` 与 `allowLegacyMasterToken`，按 MCP 2025-11-25 规范为独立客户端签发并库外持久化 `mcp-session-id`（支持 `DELETE` 终止与跨重启保活）、全 16 工具按实际副作用诚实声明 4 项 MCP `annotations`，动态保护库外密钥目录防写，保留写前快照、软删回收站、本地控制台公网隔离与 6 大一线踩坑说明。
+  - 新增 **Windows 第二交互桌面指引与助手**（`extras/second-desktop/`）与 [云端网页 AI 实时打通全案](docs/cloud-ai-realtime-bridge.md)：提供透明 PowerShell 本地账户/家庭版组策略/只读体检脚本、`.rdp` 与 Sunshine 守护模板，以及面向 AI 助手的端到端配置导航与上游开源仓库索引（零第三方二进制打包）。
+- **全量离线自动化测试**：补齐 `test_mar.py`、`test_hub_onboarding.py`、`test_browser_bridge.py` 与 `test_collab_send.py`，全量 `run_tests.py` 与 Node 语法检查全部通过，隐私脱敏静态扫描 0 命中。
+- **投递不被忙态硬拦 ＋ Antigravity v2.39 hub 注册兼容**：
+  - `tools/antigravity_direct.py`：`discover_ls` 同时扫描 `daemon/hub_*.json`（v2.39 起）与 `ls_*.json`（旧版），按 `pid` 取最新注册去重、坏 JSON 跳过；避免新版被判 `degraded`/`antigravity_unhealthy`。
+  - `tools/antigravity_adapter.py`：`verify_target`/`resolve`/`_deliver_impl` 的 `allow_running`、`force_busy` 默认改为 `True`（显式传 `False` 仍按旧严格模式）；忙态只记 `preStatus`/`busySecondsAgo`/`busyNotice`、不阻断；目标 RUNNING、HTTP 200 但观察窗内未落 `USER_INPUT` 时回执记 `status="queued"` 并提示勿重投、查本地轨迹。
+  - `tools/reach_gpt.py`：`--mode queue`（默认插入式）下 60s 活跃仅提示、不阻断；仅 `--mode sync` 保留 `busy_window` 保护。
+  - `tools/remote_doorbell.py`：去掉 `verify_target(..., allow_running=False, force_busy=False)` 硬编码，忙态默认放行。
+  - `tools/local_mcp_bridge/tools.mjs`：Super-MCP `collab_send` 默认 `mode` 由 `queue` 改为 `steer`（Codex 仍安全落回 `queue`，仅显式才 `sync`）。
+  - `tools/reach_dsh.py`：新增可选 `--from-addr` 参数并在回执中记录 `fromAddr`（默认行为 100% 向后兼容）。
+  - 离线测试新增 `hub_*.json` 单文件发现 / 同 PID 去重 / 坏 JSON 跳过、忙态默认放行 / 严格模式兼容 / `queued` 分流、浏览器桥回环（含 `::1`）与占位/空令牌拒收（含留档接口在免令牌配置下强制 401）/ 丢回执防双发及 CLI `unknown` 透传、1:1 实时留档合并（含同文异 DOM ID 独立轮次、同前缀会话文件独占、Markdown 写断重试自愈）与排障遥测 / CLI 保信封头正文压缩及 `origin_envelope.parse()` 往返解析 / 门铃四态贯通、Hub 新手引导绝对路径与打包运行态门禁 / MCP MAR 写目标与 `check` 收件箱权限边界及 TOCTOU 写护栏回归及 Codex `queue` 忙窗回归用例。
+
 ## 0.12.1（2026-12-10）
 
 - **Antigravity 新建窗口首条投递与项目归属修复**：

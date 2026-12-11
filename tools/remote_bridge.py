@@ -1741,7 +1741,7 @@ def _build_cli() -> argparse.ArgumentParser:
     h.add_argument("--force", action="store_true")
     h.add_argument("--allow-sensitive", action="store_true")
     h.add_argument("--allow-oversize", action="store_true")
-    h.add_argument("--origin-addr", default="", help="Origin return address (e.g. porta|antigravity|<id> or codex|local|<id>)")
+    h.add_argument("--origin-addr", default="", help="Origin return address (e.g. antigravity|antigravity|<id> or codex|local|<id>)")
     h.add_argument("--no-auto-wake", action="store_true", help="Disable automatic reverse wakeup on remote reply")
 
     v = sub.add_parser("verify", help="Verify exact Message-ID in IMAP to reconcile unknown sends")

@@ -12,4 +12,13 @@ rules/.sync-state.json
 /build/
 .venv/
 *.egg-info/
+.hand/
+*.pid
+*.pid.json
+tools/local_mcp_bridge/config.json
+tools/local_mcp_bridge/tokens.json
+tools/local_mcp_bridge/*.log
+transcripts/
+live_state.json
+auto_approve_audit.jsonl
 

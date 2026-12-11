@@ -33,7 +33,7 @@ if __name__ == "__main__":
     print("=== keyword_match ===")
     cands = [C(title="示例协作测试窗口", id="a"), C(title="健康计划", id="b"),
              C(title="示例协作测试窗口", id="a"),
-             C(leg="porta", hostId="local", id="c", title="受保护批次", cwd="file:///X:/%E4%BF%9D%E6%8A%A4%E5%8C%BA/x", meta={"projectName": "保护区"})]
+             C(leg="antigravity", hostId="local", id="c", title="受保护批次", cwd="file:///X:/%E4%BF%9D%E6%8A%A4%E5%8C%BA/x", meta={"projectName": "保护区"})]
     hits = wp.keyword_match(cands, "协作")
     ok(len(hits) == 1 and hits[0].id == "a", "substring unique + dedup")
     ok(len(wp.keyword_match(cands, "保护区")) == 1, "URL-decoded cwd / projectName match")

@@ -67,12 +67,12 @@ class RemoteDoorbellTests(unittest.TestCase):
 
         p2 = self.outbox / "_direct" / "bare.md"
         p2.write_text(
-            "trace_id: d-bare\ntitle: Bare\nsuggest_target: porta\nreply_mode: none\n\nbody\n",
+            "trace_id: d-bare\ntitle: Bare\nsuggest_target: antigravity\nreply_mode: none\n\nbody\n",
             encoding="utf-8",
         )
         m2 = rd.parse_front_matter(p2)
         self.assertEqual(m2["trace_id"], "d-bare")
-        self.assertEqual(m2["suggest_target"], "porta")
+        self.assertEqual(m2["suggest_target"], "antigravity")
         self.assertEqual(m2["reply_mode"], "none")
 
     def test_gdoc_pointer_alerts_once_and_never_wakes(self) -> None:
@@ -97,13 +97,13 @@ class RemoteDoorbellTests(unittest.TestCase):
         self._write_task_reply()
         self._write_handoff_row({
             "task_id": "t1", "rev": "r1", "trace_id": "tr-1", "state": "belled",
-            "auto_wake": True, "origin_addr": "porta|antigravity|conv-1",
+            "auto_wake": True, "origin_addr": "antigravity|antigravity|conv-1",
         })
         d = rd.RemoteDoorbell(
             self.cfg,
             now_fn=self._clock,
             sleep_fn=lambda _: None,
-            resolve_porta_fn=lambda cid: {"ok": True, "leg": "porta", "sessionId": f"porta|antigravity|{cid}", "convId": cid},
+            resolve_antigravity_fn=lambda cid: {"ok": True, "leg": "antigravity", "sessionId": f"antigravity|antigravity|{cid}", "convId": cid},
         )
         res = d.scan_once(dry_run=True, card=False)
         self.assertEqual(res["dry"], 1)
@@ -144,17 +144,17 @@ class RemoteDoorbellTests(unittest.TestCase):
         self.assertEqual(res["woke"], 0)
         self.assertIn("auto_wake_not_enabled", d.queue_path.read_text(encoding="utf-8"))
 
-    def test_porta_busy_retries_without_seen_or_queue(self) -> None:
+    def test_antigravity_busy_retries_without_seen_or_queue(self) -> None:
         self._write_task_reply()
         self._write_handoff_row({
             "task_id": "t1", "rev": "r1", "trace_id": "tr-1", "state": "belled",
-            "auto_wake": True, "origin_addr": "porta|antigravity|conv-busy",
+            "auto_wake": True, "origin_addr": "antigravity|antigravity|conv-busy",
         })
         d = rd.RemoteDoorbell(
             self.cfg,
             now_fn=self._clock,
             sleep_fn=lambda _: None,
-            resolve_porta_fn=lambda cid: {"ok": False, "error": "porta_busy", "retryable": True},
+            resolve_antigravity_fn=lambda cid: {"ok": False, "error": "antigravity_busy", "retryable": True},
         )
         res = d.scan_once(dry_run=False, card=False)
         self.assertEqual(res["unstable"], 1)
@@ -162,7 +162,7 @@ class RemoteDoorbellTests(unittest.TestCase):
         self.assertFalse(d.seen_path.exists())
         self.assertFalse(d.queue_path.exists())
 
-    def test_direct_card_codex_porta_dsh_and_reply_mode_isolation(self) -> None:
+    def test_direct_card_codex_antigravity_dsh_and_reply_mode_isolation(self) -> None:
         p = self.outbox / "_direct" / "ask.md"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(
@@ -191,24 +191,24 @@ class RemoteDoorbellTests(unittest.TestCase):
         self.assertNotIn("RAW_UNTRUSTED_BODY", body)
         self.assertIn("回传约定：doorbell", body)
 
-        # Second file picking Porta passes force_busy=True
+        # Second file picking Antigravity passes force_busy=True
         self.now += 120.0
         p2 = self.outbox / "_direct" / "ask2.md"
-        p2.write_text("---\ntrace_id: d-2\ntitle: Porta\n---\n\nhi\n", encoding="utf-8")
-        porta_calls: list[tuple[str, bool]] = []
+        p2.write_text("---\ntrace_id: d-2\ntitle: Antigravity\n---\n\nhi\n", encoding="utf-8")
+        antigravity_calls: list[tuple[str, bool]] = []
         d2 = rd.RemoteDoorbell(
             self.cfg,
             now_fn=self._clock,
             sleep_fn=lambda _: None,
             build_direct_groups_fn=lambda s: [
-                {"title": "Porta", "options": [{"id": "porta|antigravity|c-7", "leg": "porta", "target_id": "c-7"}]},
+                {"title": "Antigravity", "options": [{"id": "antigravity|antigravity|c-7", "leg": "antigravity", "target_id": "c-7"}]},
             ],
             choose_direct_card_fn=lambda groups, title, subtitle, timeout: groups[0]["options"][0],
-            wake_porta_fn=lambda cid, body, fb: (porta_calls.append((cid, fb)), ("queued", ""))[1],
+            wake_antigravity_fn=lambda cid, body, fb: (antigravity_calls.append((cid, fb)), ("queued", ""))[1],
         )
         res2 = d2.scan_once(dry_run=False, card=True)
         self.assertEqual(res2["woke"], 1)
-        self.assertEqual(porta_calls, [("c-7", True)])
+        self.assertEqual(antigravity_calls, [("c-7", True)])
 
     def test_direct_card_timeout_queues_once_and_budget_cap_blocks(self) -> None:
         p = self.outbox / "_direct" / "to.md"
@@ -245,6 +245,54 @@ class RemoteDoorbellTests(unittest.TestCase):
         self.assertEqual(pops, 1)
         self.assertEqual(r3["queued"], 1)
         self.assertIn("direct_budget_day", d.queue_path.read_text(encoding="utf-8"))
+
+    def test_antigravity_auto_wake_defaults_force_busy_and_preserves_four_states(self) -> None:
+        from unittest import mock as _mock
+        import antigravity_adapter as _aa
+
+        d = rd.RemoteDoorbell(self.cfg, now_fn=self._clock, sleep_fn=lambda _: None)
+        item = rd.Delivery(
+            path=self.outbox / "ok.md",
+            kind="task",
+            task_id="T-1",
+            rev="r1",
+            trace_id="tr-1",
+            meta={"title": "t", "reply_mode": "doorbell"},
+            sha256="abc",
+        )
+
+        # 1. 默认 auto-wake 传 force_busy=True & allow_running=True，并保留 consumed 状态
+        fake_adapter = _mock.Mock()
+        fake_adapter.deliver.return_value = (0, {"ok": True, "status": "consumed", "verified": True})
+        with _mock.patch.object(_aa, "AntigravityAdapter", return_value=fake_adapter):
+            st, det = d.wake_antigravity("antigravity|antigravity|c-1", "c-1", [item], dry_run=False)
+        self.assertEqual(st, "consumed")
+        self.assertEqual(det, "")
+        self.assertIs(fake_adapter.deliver.call_args.kwargs["force_busy"], True)
+        self.assertIs(fake_adapter.deliver.call_args.kwargs["allow_running"], True)
+
+        # 2. HTTP 200 未见落盘（code=5, stage=post_verify, status=queued）不得翻成 unknown 触发重投
+        fake_adapter.deliver.return_value = (
+            5,
+            {"ok": False, "stage": "post_verify", "status": "queued", "reason": "step_count_unchanged"},
+        )
+        with _mock.patch.object(_aa, "AntigravityAdapter", return_value=fake_adapter):
+            st_q, det_q = d.wake_antigravity("antigravity|antigravity|c-1", "c-1", [item], dry_run=False)
+        self.assertEqual(st_q, "queued")
+        self.assertEqual(det_q, "step_count_unchanged")
+
+        # 3. 明确拒绝（status=refused）透传 refused；无回执状态透传 unknown
+        fake_adapter.deliver.return_value = (6, {"ok": False, "status": "refused", "reason": "archived"})
+        with _mock.patch.object(_aa, "AntigravityAdapter", return_value=fake_adapter):
+            st_r, det_r = d.wake_antigravity("antigravity|antigravity|c-1", "c-1", [item], dry_run=False)
+        self.assertEqual(st_r, "refused")
+        self.assertEqual(det_r, "archived")
+
+        fake_adapter.deliver.return_value = (5, {"ok": False, "status": None, "reason": "http_error"})
+        with _mock.patch.object(_aa, "AntigravityAdapter", return_value=fake_adapter):
+            st_u, det_u = d.wake_antigravity("antigravity|antigravity|c-1", "c-1", [item], dry_run=False)
+        self.assertEqual(st_u, "unknown")
+        self.assertEqual(det_u, "http_error")
 
 
 if __name__ == "__main__":

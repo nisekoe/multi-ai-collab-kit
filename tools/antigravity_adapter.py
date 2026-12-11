@@ -1,23 +1,8 @@
 # -*- coding: utf-8 -*-
-r"""porta_adapter.py — 统一选窗器 · Porta（Antigravity）腿适配器实现草稿。
+r"""Antigravity 统一选窗适配器，纯 Python 直连 Language Server。
 
-定位：
-    替代裸 curl.exe 调用本机 Porta 代理（127.0.0.1:3170），实现《统一选窗器设计 v1.0》
-    （§2 统一候选模型 / §3 适配器契约 / §4.3 Porta 腿 / §5 选窗交互 / §6 统一退出码 / §12 用户定调）
-    的全部只读枚举、四层身份/歧义保护、卡片预排除、关键字匹配与投后真证据核验。
-
-依据（实测＋源码只读核查，2026-11-22）：
-    - Porta 代理源码：tools\porta\packages\proxy\src\index.ts（/api/health）
-      routes/conversations.ts（/api/conversations 上限 MAX_TOTAL_CONVERSATIONS=100、
-      _diskOnly/UNLOADED、/steps?tail=、POST /messages 无 RUNNING 拦截）
-      message-tracker.ts（clientMessageId 标注于 step 顶层）
-    - 本机只读实测：/api/conversations 返回 14 字段，顶层无 title 键，标题在 annotations.title / summary，
-      workspaces[].workspaceFolderAbsoluteUri 为 URL 编码 file:/// URI，annotations.archived 标归档，
-      convId（dict key / rootConversationId）与 trajectoryId 是不同 UUID。
-
-写边界：
-    本文件为评审助手 lab 侧草稿模块（不直接修改 项目根\tools\），
-    供桌面助手复审后集成进统一选窗器；默认内置只读安全与 dry_run 支持。
+保留身份、绑定、工作区保护、四态回执与步骤正文核验。
+依据为分享包既有统一选窗实现与本机已完成的 antigravity 迁移，2026-12-11。
 """
 from __future__ import annotations
 
@@ -28,9 +13,7 @@ import random
 import re
 import time
 import unicodedata
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -40,7 +23,7 @@ import receipt_tri
 
 # ── 统一退出码（对齐 v1.0 §6） ──────────────────────────────────────────────
 EXIT_OK = 0
-EXIT_ENV = 2                  # 环境或桥异常（Porta 不可达 / 无存活 LS / 协议解析错）
+EXIT_ENV = 2                  # 环境或桥异常（Antigravity 不可达 / 无存活 LS / 协议解析错）
 EXIT_NO_TARGET = 3            # 无合格目标
 EXIT_AMBIGUOUS = 4            # 歧义需点名（或列表截断禁自动放行）
 EXIT_DELIVER_VERIFY_FAIL = 5  # 投后核验失败
@@ -50,9 +33,8 @@ EXIT_MODEL_RESOLVE_FAIL = 8   # 空窗未指定模型且取默认模型失败（
 EXIT_AGENT_ERROR = 9          # 投递后本轮 tail 出现 CORTEX_STEP_TYPE_ERROR_MESSAGE
 EXIT_USER_CANCELLED = 10      # 用户在选窗卡中点取消
 
-# ── Porta 协议常量（对齐 conversations.ts） ────────────────────────────────
-DEFAULT_PORTA_BASE = os.environ.get("PORTA_BASE", "http://127.0.0.1:3170")
-PORTA_MAX_CONVERSATIONS = 100
+# ── Antigravity 协议常量（对齐 conversations.ts） ────────────────────────────────
+ANTIGRAVITY_MAX_CONVERSATIONS = 100
 DEFAULT_BUSY_WINDOW_SEC = 60
 DEFAULT_POLL_TIMEOUT_SEC = 60
 DEFAULT_POLL_INTERVAL_SEC = 2.0
@@ -71,10 +53,10 @@ ORIGIN_PAT = re.compile(r"^\[ORIGIN\s+peer_agent=(?P<name>[^\s\]|]+)[^\]]*\]\s*$
 ENVELOPE_PAT = re.compile(r"^〔[^〕]*〕\s*$")
 
 # 默认受保护工作区模式（可通过 env PROTECTED_WORKSPACES 或配置覆盖/扩展）
-_ENV_PROTECTED_PORTA = tuple(
+_ENV_PROTECTED_ANTIGRAVITY = tuple(
     p.strip() for p in os.environ.get("PROTECTED_WORKSPACES", "").split(",") if p.strip()
 )
-DEFAULT_PROTECTED_PATTERNS: Tuple[str, ...] = _ENV_PROTECTED_PORTA or (
+DEFAULT_PROTECTED_PATTERNS: Tuple[str, ...] = _ENV_PROTECTED_ANTIGRAVITY or (
     "protected-workspace",
     "private-zone",
 )
@@ -92,7 +74,7 @@ def _iso_stamp(now_ts: Optional[float] = None) -> str:
 
 
 def parse_iso_utc(value: Any) -> Optional[float]:
-    """解析 Porta 返回的 ISO-8601 时间戳（含纳秒精度如 .663404300Z）为 Unix 秒。"""
+    """解析 Antigravity 返回的 ISO-8601 时间戳（含纳秒精度如 .663404300Z）为 Unix 秒。"""
     if not isinstance(value, str) or not value.strip():
         return None
     s = value.strip()
@@ -116,7 +98,7 @@ def parse_iso_utc(value: Any) -> Optional[float]:
 
 
 def decode_file_uri(uri: str) -> str:
-    """将 Porta 的 file:/// URI（含中文百分号编码）解码为规范本地路径。"""
+    """将 Antigravity 的 file:/// URI（含中文百分号编码）解码为规范本地路径。"""
     if not uri or not isinstance(uri, str):
         return ""
     raw = uri.strip()
@@ -315,7 +297,7 @@ def extract_body_fingerprint(wrapped_text: str, max_len: int = 0) -> str:
     return core_norm[:max_len] if max_len else core_norm  # 默认全长核心指纹（GPT复审#1：48字前缀在公共接棒头下碰撞）
 
 
-def new_client_message_id(prefix: str = "porta-m") -> str:
+def new_client_message_id(prefix: str = "antigravity-m") -> str:
     rand_hex = "".join(random.choice("0123456789abcdef") for _ in range(6))
     return f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}-{rand_hex}"
 
@@ -395,7 +377,7 @@ class RegistryEntry:
     bound: bool = False                       # 是否为默认绑定协作窗
 
 
-class PortaRegistry:
+class AntigravityRegistry:
     """只读/薄静态登记册：按 (host_id, conv_id) 索引，不持久化实时 status/stepCount。"""
 
     def __init__(
@@ -409,14 +391,14 @@ class PortaRegistry:
         )
 
     @classmethod
-    def from_file(cls, path: str) -> "PortaRegistry":
+    def from_file(cls, path: str) -> "AntigravityRegistry":
         if not path or not os.path.isfile(path):
             return cls()
         with open(path, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
-        porta_cfg = raw.get("porta", raw) if isinstance(raw, dict) else {}
+        antigravity_cfg = raw.get("antigravity", raw) if isinstance(raw, dict) else {}
         entries: List[RegistryEntry] = []
-        for row in porta_cfg.get("entries", []):
+        for row in antigravity_cfg.get("entries", []):
             if not isinstance(row, dict) or not row.get("conv_id"):
                 continue
             entries.append(
@@ -436,7 +418,7 @@ class PortaRegistry:
                     bound=bool(row.get("bound", False)),
                 )
             )
-        pats = porta_cfg.get("protected_workspace_patterns")
+        pats = antigravity_cfg.get("protected_workspace_patterns")
         return cls(
             entries=entries,
             protected_patterns=pats if isinstance(pats, list) else DEFAULT_PROTECTED_PATTERNS,
@@ -475,313 +457,44 @@ class PortaRegistry:
 
 # ── HTTP 客户端（可注入 Mock 单测） ─────────────────────────────────────────
 
-class PortaHttpError(RuntimeError):
-    def __init__(self, message: str, status: int = 0) -> None:
-        super().__init__(message)
-        self.status = status
-
-
-class PortaHttpClient:
-    """基于标准库 urllib 的 Porta 代理轻量客户端。"""
-
-    def __init__(
-        self,
-        base_url: str = DEFAULT_PORTA_BASE,
-        target_app: str = "",
-        timeout: float = 30.0,
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.target_app = target_app.strip()
-        self.timeout = timeout
-
-    def _headers(self, json_body: bool = False) -> Dict[str, str]:
-        h = {"Accept": "application/json"}
-        if json_body:
-            h["Content-Type"] = "application/json; charset=utf-8"
-        if self.target_app:
-            h["x-porta-target-app"] = self.target_app
-        return h
-
-    def _is_loopback(self) -> bool:
-        try:
-            host = (urllib.parse.urlparse(self.base_url).hostname or "").lower()
-            return host in ("127.0.0.1", "localhost", "::1")
-        except Exception:
-            return False
-
-    def _request_json(
-        self,
-        method: str,
-        path: str,
-        payload: Optional[Dict[str, Any]] = None,
-        *,
-        timeout: Optional[float] = None,
-    ) -> Tuple[int, Dict[str, Any]]:
-        url = self.base_url + path
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(
-            url, data=data, headers=self._headers(json_body=payload is not None), method=method
-        )
-        eff_timeout = self.timeout if timeout is None else float(timeout)
-        open_fn = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({})).open
-            if self._is_loopback()
-            else urllib.request.urlopen
-        )
-        try:
-            with open_fn(req, timeout=eff_timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                parsed = json.loads(raw) if raw.strip() else {}
-                return int(resp.status), parsed if isinstance(parsed, dict) else {"data": parsed}
-        except urllib.error.HTTPError as exc:
-            body = ""
-            try:
-                body = exc.read().decode("utf-8", errors="replace")[:300]
-            except Exception:
-                pass
-            raise PortaHttpError(f"HTTP {exc.code} {method} {path}: {body}", status=exc.code) from exc
-        except Exception as exc:
-            raise PortaHttpError(f"连接 Porta 失败 {method} {path}: {exc}", status=0) from exc
-
-    def get_health(self) -> Dict[str, Any]:
-        _, data = self._request_json("GET", "/api/health")
-        return data
-
-    def get_conversations(self) -> Dict[str, Any]:
-        _, data = self._request_json("GET", "/api/conversations")
-        return data
-
-    def get_conversation(self, conv_id: str) -> Optional[Dict[str, Any]]:
-        safe_id = urllib.parse.quote(conv_id, safe="")
-        try:
-            _, data = self._request_json("GET", f"/api/conversations/{safe_id}")
-        except PortaHttpError as exc:
-            if exc.status in (400, 404):
-                return None
-            raise
-        if not isinstance(data, dict):
-            return None
-        traj = data.get("trajectory") if isinstance(data.get("trajectory"), dict) else {}
-        tmeta = dict(traj.get("metadata") or {}) if isinstance(traj.get("metadata"), dict) else {}
-        if not traj and not data.get("status"):
-            return None
-        return {
-            "trajectoryId": str(traj.get("trajectoryId") or ""),
-            "status": str(data.get("status") or ""),
-            "stepCount": int(data.get("numTotalSteps") or 0),
-            "createdTime": str(tmeta.get("createdAt") or ""),
-            "workspaces": tmeta.get("workspaces") if isinstance(tmeta.get("workspaces"), list) else [],
-            "annotations": {},
-            "trajectoryMetadata": tmeta,
-        }
-
-    def create_conversation(
-        self,
-        workspace_uri: str = "",
-        *,
-        project_id: str = "",
-        title: str = "",
-    ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {}
-        if (workspace_uri or "").strip():
-            payload["workspaceFolderAbsoluteUri"] = workspace_uri.strip()
-        if (project_id or "").strip():
-            payload["projectId"] = project_id.strip()
-        if (title or "").strip():
-            payload["title"] = title.strip()
-        _, data = self._request_json("POST", "/api/conversations", payload=payload)
-        return data
-
-    def get_models(self, timeout: float = 30.0) -> Dict[str, Any]:
-        _, data = self._request_json("GET", "/api/models", timeout=max(float(timeout), float(self.timeout)))
-        return data
-
-    def get_steps_tail(self, conv_id: str, tail: int = 12) -> Dict[str, Any]:
-        safe_id = urllib.parse.quote(conv_id, safe="")
-        _, data = self._request_json("GET", f"/api/conversations/{safe_id}/steps?tail={int(tail)}")
-        return data
-
-    def post_message(
-        self,
-        conv_id: str,
-        text: str,
-        client_message_id: str,
-        model: Optional[str] = None,
-    ) -> Tuple[int, Dict[str, Any]]:
-        safe_id = urllib.parse.quote(conv_id, safe="")
-        payload: Dict[str, Any] = {
-            "items": [{"text": text}],
-            "clientMessageId": client_message_id,
-        }
-        if model:
-            payload["model"] = model
-        return self._request_json("POST", f"/api/conversations/{safe_id}/messages", payload=payload)
-
-
-DEFAULT_PORTA_TRANSPORT = (
-    os.environ.get("PORTA_TRANSPORT")
-    or os.environ.get("ANTIGRAVITY_TRANSPORT")
-    or "direct"
-).strip().lower()
-
-
-class FallbackAntigravityClient:
-    """双后端传输包装器：优先 direct（直连 Antigravity LS），不可用时回退 porta。
-
-    幂等安全：
-      - 只读方法（get_health / get_conversations / get_models / get_steps_tail）：
-        primary 不可用或抛 PortaHttpError 时自动回退到 fallback。
-      - 写方法（post_message）：
-        仅在 primary 连接建立前失败（status == 0，未发出请求）时回退，HTTP 4xx/5xx 不盲目重发。
-    """
-
-    def __init__(
-        self,
-        primary: Any,
-        fallback: Any,
-    ) -> None:
-        self.primary = primary
-        self.fallback = fallback
-        self.active_transport: str = "direct"
-
-    @staticmethod
-    def _health_ok(health: Any) -> bool:
-        if not isinstance(health, dict) or health.get("status") != "ok":
-            return False
-        servers = health.get("languageServers")
-        return isinstance(servers, list) and len(servers) > 0
-
-    def get_health(self) -> Dict[str, Any]:
-        try:
-            res = self.primary.get_health()
-            if self._health_ok(res):
-                self.active_transport = "direct"
-                return res
-        except PortaHttpError:
-            pass
-        res = self.fallback.get_health()
-        self.active_transport = "porta"
-        return res
-
-    def _call_readonly(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
-        first, second = (
-            (self.primary, self.fallback)
-            if self.active_transport == "direct"
-            else (self.fallback, self.primary)
-        )
-        first_label = "direct" if first is self.primary else "porta"
-        second_label = "porta" if first is self.primary else "direct"
-        try:
-            res = getattr(first, method_name)(*args, **kwargs)
-            self.active_transport = first_label
-            return res
-        except PortaHttpError:
-            res = getattr(second, method_name)(*args, **kwargs)
-            self.active_transport = second_label
-            return res
-
-    def get_conversations(self) -> Dict[str, Any]:
-        return self._call_readonly("get_conversations")
-
-    def get_conversation(self, conv_id: str) -> Optional[Dict[str, Any]]:
-        return self._call_readonly("get_conversation", conv_id)
-
-    def create_conversation(
-        self,
-        workspace_uri: str = "",
-        *,
-        project_id: str = "",
-        title: str = "",
-    ) -> Dict[str, Any]:
-        if self.active_transport == "porta":
-            return self.fallback.create_conversation(workspace_uri, project_id=project_id, title=title)
-        try:
-            return self.primary.create_conversation(workspace_uri, project_id=project_id, title=title)
-        except PortaHttpError as exc:
-            if exc.status != 0:
-                raise
-            self.active_transport = "porta"
-            return self.fallback.create_conversation(workspace_uri, project_id=project_id, title=title)
-
-    def get_models(self, timeout: float = 30.0) -> Dict[str, Any]:
-        return self._call_readonly("get_models", timeout=timeout)
-
-    def get_steps_tail(self, conv_id: str, tail: int = 12) -> Dict[str, Any]:
-        return self._call_readonly("get_steps_tail", conv_id, tail=tail)
-
-    def post_message(
-        self,
-        conv_id: str,
-        text: str,
-        client_message_id: str,
-        model: Optional[str] = None,
-    ) -> Tuple[int, Dict[str, Any]]:
-        if self.active_transport == "porta":
-            return self.fallback.post_message(conv_id, text, client_message_id, model=model)
-        try:
-            return self.primary.post_message(conv_id, text, client_message_id, model=model)
-        except PortaHttpError as exc:
-            if exc.status != 0:
-                raise
-            self.active_transport = "porta"
-            return self.fallback.post_message(conv_id, text, client_message_id, model=model)
+from antigravity_direct import AntigravityHttpError
 
 
 def build_transport_client(
     backend: Optional[str] = None,
     *,
-    fallback_to_porta: bool = True,
-    base_url: str = DEFAULT_PORTA_BASE,
     target_app: str = "",
     timeout: float = 30.0,
 ) -> Any:
-    """按配置构造传输客户端：默认 direct（带 porta 自动回退），可选 porta / direct-only。"""
-    mode = (
-        backend
-        if backend is not None
-        else (os.environ.get("PORTA_TRANSPORT") or os.environ.get("ANTIGRAVITY_TRANSPORT") or "direct")
-    ).strip().lower()
-
-    if mode == "porta":
-        return PortaHttpClient(base_url=base_url, target_app=target_app, timeout=timeout)
-
-    try:
-        from antigravity_direct import AntigravityDirectClient  # noqa: WPS433
-    except Exception:
-        if fallback_to_porta and mode != "direct-only":
-            return PortaHttpClient(base_url=base_url, target_app=target_app, timeout=timeout)
-        raise
-
-    direct_client = AntigravityDirectClient(target_app=target_app, timeout=timeout)
-    if mode == "direct-only" or not fallback_to_porta:
-        return direct_client
-    porta_client = PortaHttpClient(base_url=base_url, target_app=target_app, timeout=timeout)
-    return FallbackAntigravityClient(primary=direct_client, fallback=porta_client)
+    """构造纯 Python Language Server 直连客户端。"""
+    mode = (backend or os.environ.get("ANTIGRAVITY_TRANSPORT") or "direct").strip().lower()
+    if mode not in ("direct", "direct-only"):
+        raise ValueError(f"不支持的 Antigravity 传输模式 {mode!r}")
+    from antigravity_direct import AntigravityDirectClient
+    return AntigravityDirectClient(target_app=target_app, timeout=timeout)
 
 
-# ── Porta 腿适配器主体 ──────────────────────────────────────────────────────
+# ── Antigravity 腿适配器主体 ──────────────────────────────────────────────────────
 
-class PortaAdapter:
-    """统一选窗器 · Antigravity 腿适配器（默认直连，支持 Porta 回退）。"""
+class AntigravityAdapter:
+    """统一选窗器 · Antigravity 腿适配器（纯 Python 直连）。"""
 
-    LEG = "porta"
+    LEG = "antigravity"
 
     def __init__(
         self,
         client: Optional[Any] = None,
-        registry: Optional[PortaRegistry] = None,
+        registry: Optional[AntigravityRegistry] = None,
         busy_window_sec: int = DEFAULT_BUSY_WINDOW_SEC,
         require_whitelist: bool = False,
         now_fn: Callable[[], float] = _utc_now_ts,
         sleep_fn: Callable[[float], None] = time.sleep,
         backend: Optional[str] = None,
-        fallback_to_porta: bool = True,
     ) -> None:
         self.client = client if client is not None else build_transport_client(
             backend=backend,
-            fallback_to_porta=fallback_to_porta,
         )
-        self.registry = registry or PortaRegistry()
+        self.registry = registry or AntigravityRegistry()
         self.busy_window_sec = int(busy_window_sec)
         self.require_whitelist = bool(require_whitelist)
         self._now = now_fn
@@ -793,15 +506,15 @@ class PortaAdapter:
         """返回 (ok, host_id, detail)。必须 status=='ok' 且至少 1 个存活 LS。"""
         try:
             health = self.client.get_health()
-        except PortaHttpError as exc:
+        except AntigravityHttpError as exc:
             return False, "antigravity", str(exc)
 
         if health.get("status") != "ok":
-            return False, "antigravity", f"Porta health 状态异常: {health.get('status')!r}"
+            return False, "antigravity", f"Antigravity health 状态异常: {health.get('status')!r}"
 
         servers = health.get("languageServers")
         if not isinstance(servers, list) or len(servers) == 0:
-            return False, "antigravity", "Porta 已启动但无存活 Antigravity Language Server 实例"
+            return False, "antigravity", "未发现存活的 Antigravity Language Server 实例"
 
         app_dirs = sorted({str(s.get("appDataDir") or "antigravity") for s in servers if isinstance(s, dict)})
         host_id = "+".join(app_dirs) if app_dirs else "antigravity"
@@ -917,22 +630,22 @@ class PortaAdapter:
                 "allowPeerInject": bool(reg.allow_peer_inject) if reg else False,
                 "expectedProjectId": reg.expected_project_id if reg else None,
                 "registered": reg is not None,
-                "lastActivitySource": "porta.lastModifiedTime(UTC)",
+                "lastActivitySource": "antigravity.lastModifiedTime(UTC)",
             },
         )
 
     def enumerate(self) -> EnumerateResult:
-        """枚举 Porta 全部候选（保留不可投原因供 verify_target / 诊断使用）。"""
+        """枚举 Antigravity 全部候选（保留不可投原因供 verify_target / 诊断使用）。"""
         ok, host_id, detail = self.check_health()
         if not ok:
             return EnumerateResult(
                 ok=False, code=EXIT_ENV, hostId=host_id, candidates=[],
-                truncated=False, total_raw=0, error="porta_unhealthy", detail=detail,
+                truncated=False, total_raw=0, error="antigravity_unhealthy", detail=detail,
             )
 
         try:
             resp = self.client.get_conversations()
-        except PortaHttpError as exc:
+        except AntigravityHttpError as exc:
             return EnumerateResult(
                 ok=False, code=EXIT_ENV, hostId=host_id, candidates=[],
                 truncated=False, total_raw=0, error="conversations_fetch_failed", detail=str(exc),
@@ -943,11 +656,11 @@ class PortaAdapter:
             return EnumerateResult(
                 ok=False, code=EXIT_ENV, hostId=host_id, candidates=[],
                 truncated=False, total_raw=0, error="invalid_payload",
-                detail="Porta /api/conversations 缺少 trajectorySummaries 字典",
+                detail="Antigravity 会话清单缺少 trajectorySummaries 字典",
             )
 
         total_raw = len(summaries)
-        truncated = total_raw >= PORTA_MAX_CONVERSATIONS
+        truncated = total_raw >= ANTIGRAVITY_MAX_CONVERSATIONS
         now_ts = self._now()
 
         cands: List[UnifiedCandidate] = []
@@ -975,7 +688,7 @@ class PortaAdapter:
             return None
         try:
             raw = getter(want)
-        except PortaHttpError:
+        except AntigravityHttpError:
             return None
         if not isinstance(raw, dict):
             return None
@@ -1005,7 +718,7 @@ class PortaAdapter:
         show_archived: bool = False,
     ) -> List[Dict[str, Any]]:
         """生成面向用户的卡片选项列表：标题大字优先，仅同标题重名行自动补消歧副标。"""
-        active = PortaAdapter.filter_for_card(candidates, show_archived=show_archived)
+        active = AntigravityAdapter.filter_for_card(candidates, show_archived=show_archived)
         title_counts: Dict[str, int] = {}
         for c in active:
             key = normalize_text(c.title)
@@ -1047,14 +760,15 @@ class PortaAdapter:
         enum_result: Optional[EnumerateResult] = None,
         *,
         allow_protected: bool = False,
-        allow_running: bool = False,
-        force_busy: bool = False,
+        # 默认采用插入式投递语义，不因忙态硬拦（显式传 False 仍按严格模式拒收）。
+        allow_running: bool = True,
+        force_busy: bool = True,
         require_whitelist: Optional[bool] = None,
     ) -> VerifyResult:
         """所有入口（显式 ID/别名/关键字/卡片选中）必须复用的同一投前校验。"""
         er = enum_result if enum_result is not None else self.enumerate()
         if not er.ok:
-            return VerifyResult(False, er.code, None, er.error or "porta_unhealthy", er.detail)
+            return VerifyResult(False, er.code, None, er.error or "antigravity_unhealthy", er.detail)
 
         want = (conv_id or "").strip()
         if not want:
@@ -1075,7 +789,7 @@ class PortaAdapter:
         if hit is None:
             return VerifyResult(
                 False, EXIT_TARGET_INVALID, None, "not_found",
-                f"Porta 会话列表中找不到 convId={want}（可能已关闭、或超出 100 条窗口）",
+                f"Antigravity 会话列表中找不到 convId={want}（可能已关闭、或超出 100 条窗口）",
             )
 
         # 排除：归档 / _diskOnly(UNLOADED) / 未知状态
@@ -1117,11 +831,11 @@ class PortaAdapter:
                 f"会话「{hit.title}」未加入 allow_peer_inject 白名单，需经用户选窗卡确认后再登记",
             )
 
-        # 判活与忙窗检查（验收场景 #8；Porta 服务端本身不拦 RUNNING！）
+        # 判活与忙窗检查（验收场景 #8；Antigravity 服务端本身不拦 RUNNING！）
         if hit.status == "running" and not allow_running:
             return VerifyResult(
                 False, EXIT_BUSY, hit, "target_running",
-                f"目标会话「{hit.title}」正在运行（RUNNING），Porta 服务端不拦并发，已拒绝注入",
+                f"目标会话「{hit.title}」正在运行（RUNNING），Antigravity 服务端不拦并发，已拒绝注入",
             )
         if hit.status == "busy_recent" and not force_busy:
             return VerifyResult(
@@ -1176,8 +890,9 @@ class PortaAdapter:
         alias_or_name: str = "",
         keyword: str = "",
         allow_protected: bool = False,
-        allow_running: bool = False,
-        force_busy: bool = False,
+        # 忙态默认放行不阻断（显式传 False 仍按严格模式拒收）。
+        allow_running: bool = True,
+        force_busy: bool = True,
     ) -> ResolveResult:
         """统一寻址入口：显式 ID > 精确别名 > 关键字 > 绑定窗 > 唯一活跃候选；守「绝不猜」。"""
         er = self.enumerate()
@@ -1243,7 +958,7 @@ class PortaAdapter:
                 if er.truncated:
                     return ResolveResult(
                         False, EXIT_AMBIGUOUS, None, exact_title, "truncated_block",
-                        "Porta 会话列表已达 100 条截断上限，禁止非 ID 唯一自动放行，请确认", True,
+                        "Antigravity 会话列表已达 100 条截断上限，禁止非 ID 唯一自动放行，请确认", True,
                     )
                 vr = self.verify_target(
                     exact_title[0].id, er,
@@ -1285,7 +1000,7 @@ class PortaAdapter:
             if er.truncated:
                 return ResolveResult(
                     False, EXIT_AMBIGUOUS, None, hits, "truncated_block",
-                    f"Porta 列表已达 {PORTA_MAX_CONVERSATIONS} 条截断上限，禁止关键字自动放行，请卡片确认", True,
+                    f"Antigravity 列表已达 {ANTIGRAVITY_MAX_CONVERSATIONS} 条截断上限，禁止关键字自动放行，请卡片确认", True,
                 )
             vr = self.verify_target(
                 hits[0].id, er,
@@ -1313,12 +1028,12 @@ class PortaAdapter:
         if er.truncated:
             return ResolveResult(
                 False, EXIT_AMBIGUOUS, None, active, "truncated_block",
-                f"Porta 列表已达 {PORTA_MAX_CONVERSATIONS} 条截断上限，禁止无点名自动放行", True,
+                f"Antigravity 列表已达 {ANTIGRAVITY_MAX_CONVERSATIONS} 条截断上限，禁止无点名自动放行", True,
             )
 
         pool = [c for c in active if (not self.require_whitelist or c.meta.get("allowPeerInject"))]
         if len(pool) == 0:
-            return ResolveResult(False, EXIT_NO_TARGET, None, [], "no_active", "没有可投递的活跃 Porta 对话", False)
+            return ResolveResult(False, EXIT_NO_TARGET, None, [], "no_active", "没有可投递的活跃 Antigravity 对话", False)
         if len(pool) > 1:
             return ResolveResult(
                 False, EXIT_AMBIGUOUS, None, pool, "multiple_active",
@@ -1378,7 +1093,7 @@ class PortaAdapter:
         return STEP_ERROR_MESSAGE
 
     def _resolve_default_model(self) -> Tuple[Optional[str], str]:
-        """为空窗向 Porta /api/models 解析默认模型；失败必须明确返回错误，严禁静默降级。"""
+        """为空窗向 Antigravity GetCascadeModelConfigData 解析默认模型；失败必须明确返回错误，严禁静默降级。"""
         if not hasattr(self.client, "get_models"):
             return None, "client_missing_get_models"
         try:
@@ -1440,7 +1155,10 @@ class PortaAdapter:
                 continue
             step_core = extract_body_fingerprint(self._extract_user_step_text(step))
             fp_ok = bool(body_fingerprint) and (step_core == body_fingerprint)  # 全长核心对称比对（GPT复审#1）
-            cid_ok = bool(client_message_id) and (step.get("clientMessageId") == client_message_id)
+            cid_ok = bool(client_message_id) and (
+                step.get("clientMessageId") == client_message_id
+                or msg_envelope.parse(self._extract_user_step_text(step)).get("msgId") == client_message_id
+            )
             # 扫全批新增step：优先正文＋CID双命中；异CID同文在先不得break漏掉后面正确step（GPT桥复审#1）
             if fp_ok and cid_ok:
                 matched_user_idx = abs_idx
@@ -1530,13 +1248,13 @@ class PortaAdapter:
             else (info.get("reason") if rejected else None)
         )
         info.update(receipt_tri.report(
-            "porta", conv_id, landed=landed, accepted=True if 200 <= http < 300 else None,
+            "antigravity", conv_id, landed=landed, accepted=True if 200 <= http < 300 else None,
             reply=bool(info.get("replyStepIndex") is not None) and not has_agent_error,
             error=err_token, reason=info.get("reason") or "",
         ))
         if landed:
             info["verified"] = True
-        elif has_agent_error or stage == "model_resolve":
+        elif has_agent_error or stage in ("model_resolve", "queued"):
             info["verified"] = False
         return code, info
 
@@ -1548,8 +1266,10 @@ class PortaAdapter:
         peer_agent: str,
         dry_run: bool = False,
         allow_protected: bool = False,
-        allow_running: bool = False,
-        force_busy: bool = False,
+        # 实际发送默认放行忙态（Antigravity 服务端本身支持并发），
+        # 忙态只记录在回执，不阻断投递；迟迟无回复由投后核验/本地轨迹诊断，不自动重投。
+        allow_running: bool = True,
+        force_busy: bool = True,
         wait_for_reply: bool = True,
         poll_timeout_sec: float = DEFAULT_POLL_TIMEOUT_SEC,
         poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
@@ -1578,7 +1298,7 @@ class PortaAdapter:
             self._hydrate_missing_candidate(conv_id.strip(), er)
 
         # 投前现查绑定（单一正本 binding_verdict：排归档、按 lastModifiedTime 排、无关新窗放行、支持人点名确认）
-        _binding = (binding if binding is not None else os.environ.get("PORTA_BINDING", "")).strip()
+        _binding = (binding if binding is not None else os.environ.get("ANTIGRAVITY_BINDING", "")).strip()
         rows = [
             {
                 "id": c.id,
@@ -1669,7 +1389,7 @@ class PortaAdapter:
             return EXIT_TARGET_INVALID, {"ok": False, "stage": "envelope_check", "reason": "invalid_envelope",
                                          "detail": str(exc), "convId": cand.id, "leg": self.LEG}
         body_fp = extract_body_fingerprint(wrapped)
-        cid = new_client_message_id()
+        cid = msg_envelope.parse(wrapped)["msgId"]
         pre_step = int(cand.meta.get("stepCount") or 0)
 
         # 模型决策：老窗（pre_step > 0）一律不强传 model，仅在空窗或显式指定时传；空窗取默认失败严禁静默降级
@@ -1702,6 +1422,7 @@ class PortaAdapter:
                 }
             model_used = resolved_model
 
+        busy_forced = getattr(cand, "status", "") in ("running", "busy_recent")
         base_receipt: Dict[str, Any] = {
             "at": _iso_stamp(self._now()),
             "leg": self.LEG,
@@ -1717,9 +1438,16 @@ class PortaAdapter:
             "truncated": cand.truncated,
             "bindingVerdict": chk.get("reason"),
             "model_used": model_used,
+            "preStatus": getattr(cand, "status", ""),
+            "busySecondsAgo": getattr(cand, "busySecondsAgo", None),
             "error_step_index": None,
             "shortError": "",
         }
+        if busy_forced:
+            base_receipt["busyNotice"] = (
+                "目标忙态已放行（allow_running/force_busy），按插入式继续投递、不阻断；"
+                "若观察窗内未落 USER_INPUT 步则记 queued，勿重投，查本地轨迹"
+            )
         if tier_filled:
             base_receipt["tierTagAutoFilled"] = True
             base_receipt["tierTag"] = "判断"
@@ -1748,7 +1476,7 @@ class PortaAdapter:
                 http_status, resp = self.client.post_message(cand.id, wrapped, cid, model=model_used)
             else:
                 http_status, resp = self.client.post_message(cand.id, wrapped, cid)
-        except PortaHttpError as exc:
+        except AntigravityHttpError as exc:
             return EXIT_DELIVER_VERIFY_FAIL, dict(
                 base_receipt,
                 ok=False,
@@ -1783,7 +1511,7 @@ class PortaAdapter:
                     after_c = next((x for x in er_after.candidates if x.id == cand.id), None)
                     if after_c:
                         latest_status = after_c.status
-            except PortaHttpError as exc:
+            except AntigravityHttpError as exc:
                 last_check = {"error": str(exc)}
 
             step_grew = int(last_check.get("stepCount") or 0) > pre_step
@@ -1894,6 +1622,28 @@ class PortaAdapter:
                 matchedClientMessageId=bool(last_check.get("matchedClientMessageId")),
                 postStatus=latest_status or "running",
                 note="正文已确认落入会话且正在思考中（超过观察窗），切勿重投以免撞车",
+            )
+
+        # 目标正在 RUNNING 时：HTTP 2xx 已受理、但观察窗内尚未落出 USER_INPUT 步 → 记 queued（勿重投）；
+        # 注意 busy_recent 实际对应 STATUS_IDLE，若空闲态轮询未落盘仍应按 post_verify 失败处理，不掩盖异常。
+        if (
+            200 <= int(http_status or 0) < 300
+            and not fp_hit
+            and (cand.status == "running" or latest_status == "running")
+        ):
+            return EXIT_OK, dict(
+                base_receipt,
+                ok=True,
+                code=EXIT_OK,
+                stage="queued",
+                reason="accepted_queued_no_step_yet",
+                http=http_status,
+                postStep=last_check.get("stepCount", pre_step),
+                matchedBodyFingerprint=False,
+                matchedClientMessageId=bool(last_check.get("matchedClientMessageId")),
+                postStatus=latest_status or cand.status,
+                note="服务端已受理（queued），观察窗内尚未落出 USER_INPUT 步；"
+                     "勿自动重投/双发，请只读查本地轨迹 get_steps_tail 确认",
             )
 
         return EXIT_DELIVER_VERIFY_FAIL, dict(

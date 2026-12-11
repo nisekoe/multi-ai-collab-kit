@@ -9,7 +9,7 @@
 - `--mode sync`（需显式指定，阻塞兜底）：通过 `codex exec resume` 同步续跑一轮，用于桌面端未运行时的兜底。
 - `--dry-run` 复验并预览正文，不弹卡、不落库、不启动后端。`--file <文件>` 可读取 UTF-8 长文。
 
-真实投递需要支持相应命令的 Codex CLI。工具优先读取 `KIT_CODEX_BIN`，其次从 PATH 或 Windows 桌面安装定位。只有本机可核实的窗口能用此桥接方式。具体的目标检查与回执见 [投递闸覆盖范围](gate-coverage.md)。
+真实投递需要安装 **Codex 桌面端**（可见窗口交互，内置 `codex` 可执行文件）或 PATH 中支持相应命令的 `codex` 可执行文件。工具优先读取 `KIT_CODEX_BIN`，其次从 PATH 或 Windows 桌面安装定位。只有本机可核实的窗口能用此桥接方式。具体的目标检查与回执见 [投递闸覆盖范围](gate-coverage.md)。
 
 ## 主备投递路线与 Windows UAC 适配
 

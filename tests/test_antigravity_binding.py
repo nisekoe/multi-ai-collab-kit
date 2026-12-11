@@ -1,4 +1,4 @@
-"""Porta 腿的投前绑定判定：最新放行、旧绑定要确认、无绑定要确认。"""
+"""Antigravity 腿的投前绑定判定：最新放行、旧绑定要确认、无绑定要确认。"""
 import os
 import sys
 import unittest
@@ -7,7 +7,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if os.path.join(REPO, "tools") not in sys.path:
     sys.path.insert(0, os.path.join(REPO, "tools"))
 
-import porta_adapter as pa  # noqa: E402
+import antigravity_adapter as pa  # noqa: E402
 
 ROWS = [
     {"id": "aaaa1111-0000", "last": "2026-11-24T03:00:00"},
@@ -110,8 +110,8 @@ class BindingVerdictTest(unittest.TestCase):
         self.assertFalse(filled2)
         self.assertEqual(patched2, already)
 
-    # F7: ask_card --from-porta --send-text 选完直接带人点名投递
-    def test_f7_ask_card_from_porta_send_one_shot(self):
+    # F7: ask_card --from-antigravity --send-text 选完直接带人点名投递
+    def test_f7_ask_card_from_antigravity_send_one_shot(self):
         import contextlib
         import io
         import json
@@ -124,11 +124,11 @@ class BindingVerdictTest(unittest.TestCase):
         fake_adapter = mock.Mock()
         fake_adapter.deliver.return_value = (0, {"ok": True, "status": "consumed", "bindingVerdict": "human_confirmed"})
         buf = io.StringIO()
-        with mock.patch.object(ask_card, "porta_groups", return_value=groups), \
+        with mock.patch.object(ask_card, "antigravity_groups", return_value=groups), \
                 mock.patch.object(ask_card, "choose_from_groups", return_value=groups[0]["options"][0]), \
-                mock.patch.object(pa, "PortaAdapter", return_value=fake_adapter), \
+                mock.patch.object(pa, "AntigravityAdapter", return_value=fake_adapter), \
                 contextlib.redirect_stdout(buf):
-            code = ask_card.main(["--from-porta", "--send-text", "测试直投", "--peer-agent", "desktop_bot", "--no-wait"])
+            code = ask_card.main(["--from-antigravity", "--send-text", "测试直投", "--peer-agent", "desktop_bot", "--no-wait"])
         self.assertEqual(code, 0)
         kwargs = fake_adapter.deliver.call_args.kwargs
         self.assertTrue(kwargs["confirmed"])

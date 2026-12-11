@@ -7,7 +7,7 @@
 ## 一、两种来件模式
 
 1. **任务回件（`outbox/<task_id>/<rev>/*.md`）—— 精准回叫原窗口**
-   - 派单时通过 `tools/remote_bridge.py handoff --origin-addr <leg|host|session>` 在本机台账绑定原发起窗（如 `porta|antigravity|<convId>` 或 `codex|local|<threadId>` 或 `dsh|local|<sessionId>`）。
+   - 派单时通过 `tools/remote_bridge.py handoff --origin-addr <leg|host|session>` 在本机台账绑定原发起窗（如 `antigravity|antigravity|<convId>` 或 `codex|local|<threadId>` 或 `dsh|local|<sessionId>`）。
    - `origin_addr` **绝不**写进邮件正文或 `brief.md`。
    - `remote_doorbell.py` 仅对本机登记且处于 `state == "belled"`、最新修订且 `auto_wake == true` 的任务回件自动叫醒，严格按 `(task_id, rev, trace_id)` 三元组精确匹配，绝不跨平台盲猜。
 2. **主动来件（`outbox/_direct/*.md`）—— 无地址三端弹卡选窗**
@@ -16,7 +16,7 @@
      ---
      trace_id: direct-20261202-0900-a1b2
      title: 请核查一个边界问题
-     suggest_target: codex      # 可选：codex / porta / dsh（仅影响卡片分组排序）
+     suggest_target: codex      # 可选：codex / antigravity / dsh（仅影响卡片分组排序）
      priority: normal
      summary: 一句话摘要（最多 60 字，用于卡片副标题）
      reply_mode: none           # none（默认，本机结案即可） | doorbell（处理完走 remote_bridge 发门铃回传）

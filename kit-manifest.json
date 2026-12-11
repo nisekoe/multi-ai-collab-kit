@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "0.12.1",
+  "version": "1.0.1",
   "channel": "stable",
-  "releasedAt": "2026-12-10",
+  "releasedAt": "2026-12-12",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-0.12.1.zip",
-      "sha256": "ce797036f19ec7d7af384de3c65d756de3717d1df5bf26ff76e4d63956f39fca",
-      "size": 371786
+      "name": "kit-1.0.1.zip",
+      "sha256": "cce0879a20b15d0e6187467467924316e81215fa6eeecfae4c33b2dd1ac598b2",
+      "size": 599307
     }
   ],
   "plugins": [],
-  "notes": "见仓库提交记录"
+  "notes": "Hub/MAR 双仓合体、四端实时互联、本地 Super-MCP、浏览器桥接与 1:1 实时留档"
 }

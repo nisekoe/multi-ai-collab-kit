@@ -1,0 +1,105 @@
+{
+  "version": 2,
+  "core": "core/CORE.md",
+  "packs": [
+    {
+      "id": "delivery",
+      "title": "投递包",
+      "file": "packs/投递包.md",
+      "when": [
+        "投递",
+        "发消息",
+        "选窗",
+        "卡片",
+        "投递闸",
+        "回执",
+        "新窗口",
+        "跨窗"
+      ]
+    },
+    {
+      "id": "closeout",
+      "title": "收工包",
+      "file": "packs/收工包.md",
+      "when": [
+        "收工",
+        "交活",
+        "记账",
+        "账本",
+        "留档",
+        "互查",
+        "三态",
+        "固化"
+      ]
+    },
+    {
+      "id": "lookup",
+      "title": "查找包",
+      "file": "packs/查找包.md",
+      "when": [
+        "找文件",
+        "查找",
+        "搜索",
+        "对话记录",
+        "流水",
+        "上下文",
+        "正本"
+      ]
+    }
+  ],
+  "catalogs": [
+    {
+      "id": "rules",
+      "root": "{{RULES_DIR}}",
+      "glob": "*.md",
+      "recursive": false,
+      "summary": "heading",
+      "needs_tag": true
+    },
+    {
+      "id": "tools",
+      "root": "{{TOOLS_DIR}}",
+      "glob": "*.py",
+      "recursive": false,
+      "summary": "docstring",
+      "needs_tag": true
+    },
+    {
+      "id": "frameworks",
+      "root": "{{FRAMEWORKS_DIR}}",
+      "glob": "*.md",
+      "recursive": false,
+      "summary": "heading",
+      "needs_tag": false
+    },
+    {
+      "id": "onepagers",
+      "root": "{{ONEPAGERS_DIR}}",
+      "glob": "*.md",
+      "recursive": false,
+      "summary": "heading",
+      "needs_tag": false
+    },
+    {
+      "id": "adr",
+      "root": "{{ADR_DIR}}",
+      "glob": "*.md",
+      "recursive": false,
+      "summary": "heading",
+      "needs_tag": false
+    },
+    {
+      "id": "events",
+      "root": "{{EVENTS_DIR}}",
+      "glob": "*.md",
+      "recursive": false,
+      "summary": "name",
+      "needs_tag": false
+    }
+  ],
+  "rewrites": [],
+  "guards": {
+    "min_keep_ratio": 0.5,
+    "min_similarity": 0.35
+  }
+}

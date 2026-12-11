@@ -7,7 +7,7 @@ import _testenv; _testenv.sandbox()
 # -*- coding: utf-8 -*-
 """分组卡断言 —— 夹具驱动（2026-11-22 桌面助手改造）。
 
-原为活体数据脚本（断言特定 Porta 会话标题在场且最新），会话一归档即塌
+原为活体数据脚本（断言特定 Antigravity 会话标题在场且最新），会话一归档即塌
 （GPT UNC 补丁轮回归发现：示例协作窗口/Video/讨论等窗当晚已 archived）。
 改为合成夹具确定性覆盖原全部断言语义；活体只做结构冒烟＋动态保护/归档排除
 不变量（不依赖任何特定标题）。原活体版备份 .bak-20261122-fixture。
@@ -20,7 +20,7 @@ if __name__ == "__main__":
 
 
     def C(id, title, **kw):
-        base = dict(leg="porta", hostId="antigravity", id=id, title=title,
+        base = dict(leg="antigravity", hostId="antigravity", id=id, title=title,
                     alias="", display_title=title, role="peer", cwd="",
                     status="idle", lastActivity="2026-11-22T22:00:00Z",
                     busySecondsAgo=3600, reachable=True, unusableReason="",

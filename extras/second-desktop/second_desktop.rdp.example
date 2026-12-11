@@ -1,0 +1,10 @@
+screen mode id:i:1
+desktopwidth:i:1920
+desktopheight:i:1080
+desktopscalefactor:i:100
+smart sizing:i:1
+session bpp:i:32
+full address:s:127.0.0.2
+username:s:.\ai_desk
+audiomode:i:2
+redirectclipboard:i:1

@@ -1,0 +1,12 @@
+{
+  "host": "127.0.0.1",
+  "port": 8796,
+  "bridge_token": "replace-with-random-secret",
+  "new_chat_url": "https://gemini.google.com/app",
+  "default_new_chat_mode": "",
+  "default_new_chat_model": "",
+  "default_mention_prefix": "",
+  "default_mention_query": "",
+  "default_mention_match": "",
+  "lease_timeout_sec": 90
+}

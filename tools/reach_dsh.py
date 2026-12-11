@@ -203,6 +203,8 @@ def main(argv=None) -> int:
                     help="发件方会话 id（默认取 DSH_SESSION_ID；用来把回话关联回原窗口）")
     ap.add_argument("--origin", default="",
                     help="发件同僚 AI 名（如 review_bot/gpt）；正文首行加 ORIGIN 信任名牌（P1-3）")
+    ap.add_argument("--from-addr", default="",
+                    help="发件地址 腿|主机|会话（默认 harbor|local|<发件会话>；云端成员可传 web_ai|cloud|mcp）")
     ap.add_argument("--ask", action="store_true",
                     help="目标缺失/归档/歧义时弹系统选窗卡片请用户点选、唤起 DSH 或重扫")
     ap.add_argument("--card-timeout", type=float, default=300.0,
@@ -333,7 +335,14 @@ def main(argv=None) -> int:
         return 2
 
     sender = (args.from_sid or CP.my_session_id() or "").strip()
-    env = ME.new_envelope(task_id=getattr(args, "task_id", ""), reply_to=getattr(args, "reply_to", ""), peer_agent=getattr(args, "origin", ""))
+    from_addr = (getattr(args, "from_addr", "") or "").strip() or (ME.addr("harbor", "local", sender) if sender else "")
+    env = ME.new_envelope(
+        task_id=getattr(args, "task_id", ""),
+        reply_to=getattr(args, "reply_to", ""),
+        peer_agent=getattr(args, "origin", ""),
+        from_addr=from_addr,
+        to_addr=ME.addr("harbor", "local", sid),
+    )
     text = ME.wrap(text, env)
     payload = {"sessionId": sid, "text": text, "mode": args.mode, "expect": "desktop"}
     if sender:
@@ -344,7 +353,7 @@ def main(argv=None) -> int:
     stock = {"at": _stamp(), "targetSessionId": sid, "role": got.get("role"),
              "basis": basis, "mode": args.mode, "chars": len(text), "http": status,
              "msgId": env["msgId"], "taskId": env.get("taskId"), "replyTo": env.get("replyTo"),
-             "peerAgent": env.get("peerAgent")}
+             "peerAgent": env.get("peerAgent"), "fromAddr": env.get("from", "")}
 
     if status == 0:
         # 连都没连上：结果**未知**（可能已经到了，也可能没到）

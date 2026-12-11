@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""porta_adapter 空窗默认模型＋本轮 ERROR_MESSAGE 检测＋ask_card 新建窗口回归测试。"""
+"""antigravity_adapter 空窗默认模型＋本轮 ERROR_MESSAGE 检测＋ask_card 新建窗口回归测试。"""
 from __future__ import annotations
 
 import contextlib
@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
@@ -17,7 +18,7 @@ if str(REPO_TOOLS) not in sys.path:
     sys.path.insert(0, str(REPO_TOOLS))
 
 import ask_card  # noqa: E402
-import porta_adapter as pa  # noqa: E402
+import antigravity_adapter as pa  # noqa: E402
 import receipt_tri  # noqa: E402
 
 
@@ -32,7 +33,7 @@ class FakeClock:
         self.t += sec
 
 
-class FakePortaClient:
+class FakeAntigravityClient:
     def __init__(
         self,
         conversations: Dict[str, Any],
@@ -134,7 +135,7 @@ def _default_models_payload(model_id: str = "MODEL_PLACEHOLDER_M532") -> Dict[st
     }
 
 
-class TestPortaAdapterModelAndErrors(unittest.TestCase):
+class TestAntigravityAdapterModelAndErrors(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmpdir = tempfile.TemporaryDirectory()
@@ -173,8 +174,8 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
                 {"type": pa.STEP_PLANNER_RESPONSE, "status": pa.STEP_STATUS_DONE, "plannerResponse": {"response": "收到"}},
             ],
         }]
-        cli = FakePortaClient(convs, models=_default_models_payload(), steps_seq=steps)
-        ad = pa.PortaAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        cli = FakeAntigravityClient(convs, models=_default_models_payload(), steps_seq=steps)
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
 
         code, rec = ad.deliver("c-old", body, **self._deliver_opts("c-old"))
         self.assertEqual(code, pa.EXIT_OK)
@@ -185,6 +186,26 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
         self.assertIsNone(rec["error_step_index"])
         self.assertEqual(rec["shortError"], "")
         self.assertEqual(rec["status"], "consumed")
+
+    def test_direct_steps_match_envelope_message_id_without_transport_field(self) -> None:
+        convs = {"c-old": _make_conv("c-old", "直连回执", steps=10)}
+        client = FakeAntigravityClient(convs)
+
+        def steps_from_post(conv_id: str, tail: int = 24) -> Dict[str, Any]:
+            sent_text = client.posted[-1][1]
+            return {"offset": 10, "stepCount": 12, "steps": [
+                {"type": pa.STEP_USER_INPUT, "userInput": {"items": [{"text": sent_text}]}},
+                {"type": pa.STEP_PLANNER_RESPONSE, "status": pa.STEP_STATUS_DONE,
+                 "plannerResponse": {"response": "收到"}},
+            ]}
+
+        client.get_steps_tail = steps_from_post
+        adapter = pa.AntigravityAdapter(client=client, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        code, receipt = adapter.deliver("c-old", "[判断] 直连信封核验", **self._deliver_opts("c-old"))
+        self.assertEqual(code, pa.EXIT_OK)
+        self.assertEqual(receipt["leg"], "antigravity")
+        self.assertTrue(receipt["matchedClientMessageId"])
+        self.assertEqual(receipt["status"], "consumed")
 
     def test_02_old_window_explicit_model_passed_through(self) -> None:
         convs = {"c-old": _make_conv("c-old", "老窗口", steps=10)}
@@ -197,8 +218,8 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
                 {"type": pa.STEP_PLANNER_RESPONSE, "status": pa.STEP_STATUS_DONE, "plannerResponse": {"response": "好"}},
             ],
         }]
-        cli = FakePortaClient(convs, models=_default_models_payload(), steps_seq=steps)
-        ad = pa.PortaAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        cli = FakeAntigravityClient(convs, models=_default_models_payload(), steps_seq=steps)
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
 
         code, rec = ad.deliver("c-old", body, **self._deliver_opts("c-old", model="MODEL_EXPLICIT_X"))
         self.assertEqual(code, pa.EXIT_OK)
@@ -217,8 +238,8 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
                 {"type": pa.STEP_PLANNER_RESPONSE, "status": pa.STEP_STATUS_DONE, "plannerResponse": {"response": "OK"}},
             ],
         }]
-        cli = FakePortaClient(convs, models=_default_models_payload("MODEL_PLACEHOLDER_M532"), steps_seq=steps)
-        ad = pa.PortaAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        cli = FakeAntigravityClient(convs, models=_default_models_payload("MODEL_PLACEHOLDER_M532"), steps_seq=steps)
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
 
         code, rec = ad.deliver("c-new", body, **self._deliver_opts("c-new"))
         self.assertEqual(code, pa.EXIT_OK)
@@ -246,8 +267,8 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
                 {"type": pa.STEP_PLANNER_RESPONSE, "status": pa.STEP_STATUS_DONE, "plannerResponse": {"response": "OK"}},
             ],
         }]
-        cli = FakePortaClient(convs, models=models, steps_seq=steps)
-        ad = pa.PortaAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        cli = FakeAntigravityClient(convs, models=models, steps_seq=steps)
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
 
         code, rec = ad.deliver("c-new", body, **self._deliver_opts("c-new"))
         self.assertEqual(code, pa.EXIT_OK)
@@ -259,8 +280,8 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
         body = "[判断] 取默认模型失败严禁降级"
 
         # 5a: /api/models 抛异常
-        cli_err = FakePortaClient(convs, models=pa.PortaHttpError("HTTP 500 GET /api/models", status=500))
-        ad_err = pa.PortaAdapter(client=cli_err, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        cli_err = FakeAntigravityClient(convs, models=pa.AntigravityHttpError("HTTP 500 GET /api/models", status=500))
+        ad_err = pa.AntigravityAdapter(client=cli_err, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
         code, rec = ad_err.deliver("c-new", body, **self._deliver_opts("c-new"))
         self.assertEqual(code, pa.EXIT_MODEL_RESOLVE_FAIL)
         self.assertEqual(len(cli_err.posted), 0)
@@ -270,8 +291,8 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
         self.assertIsNone(rec["model_used"])
 
         # 5b: /api/models 返回空表
-        cli_empty = FakePortaClient(convs, models={"clientModelConfigs": []})
-        ad_empty = pa.PortaAdapter(client=cli_empty, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        cli_empty = FakeAntigravityClient(convs, models={"clientModelConfigs": []})
+        ad_empty = pa.AntigravityAdapter(client=cli_empty, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
         code2, rec2 = ad_empty.deliver("c-new", body, **self._deliver_opts("c-new"))
         self.assertEqual(code2, pa.EXIT_MODEL_RESOLVE_FAIL)
         self.assertEqual(len(cli_empty.posted), 0)
@@ -294,8 +315,8 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
                 },
             ],
         }]
-        cli = FakePortaClient(convs, models=_default_models_payload(), steps_seq=steps)
-        ad = pa.PortaAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        cli = FakeAntigravityClient(convs, models=_default_models_payload(), steps_seq=steps)
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
 
         code, rec = ad.deliver("c-new", body, **self._deliver_opts("c-new", wait_for_reply=False))
         self.assertEqual(code, pa.EXIT_AGENT_ERROR)
@@ -324,8 +345,8 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
                 },
             ],
         }]
-        cli = FakePortaClient(convs, models=_default_models_payload(), steps_seq=steps)
-        ad = pa.PortaAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        cli = FakeAntigravityClient(convs, models=_default_models_payload(), steps_seq=steps)
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
 
         code, rec = ad.deliver("c-old", body, **self._deliver_opts("c-old", wait_for_reply=True))
         self.assertEqual(code, pa.EXIT_AGENT_ERROR)
@@ -360,8 +381,8 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
                 ],
             },
         ]
-        cli = FakePortaClient(convs, models=_default_models_payload(), steps_seq=steps_seq)
-        ad = pa.PortaAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        cli = FakeAntigravityClient(convs, models=_default_models_payload(), steps_seq=steps_seq)
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
 
         code, rec = ad.deliver("c-new", body, **self._deliver_opts("c-new", wait_for_reply=False))
         self.assertEqual(code, pa.EXIT_AGENT_ERROR)
@@ -383,8 +404,8 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
                 {"type": pa.STEP_PLANNER_RESPONSE, "status": pa.STEP_STATUS_DONE, "plannerResponse": {"response": "本轮正常"}},
             ],
         }]
-        cli = FakePortaClient(convs, models=_default_models_payload(), steps_seq=steps)
-        ad = pa.PortaAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        cli = FakeAntigravityClient(convs, models=_default_models_payload(), steps_seq=steps)
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
 
         code, rec = ad.deliver("c-old", body, **self._deliver_opts("c-old"))
         self.assertEqual(code, pa.EXIT_OK)
@@ -404,12 +425,100 @@ class TestPortaAdapterModelAndErrors(unittest.TestCase):
             ],
         }]
         cli = LegacyThreeArgClient(convs, steps)
-        ad = pa.PortaAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
 
         code, rec = ad.deliver("c-old", body, **self._deliver_opts("c-old"))
         self.assertEqual(code, pa.EXIT_OK)
         self.assertEqual(len(cli.posted), 1)
         self.assertIsNone(rec["model_used"])
+
+    def test_11_running_and_busy_recent_allowed_by_default_and_strict_mode_preserved(self) -> None:
+        running_conv = _make_conv("c-run", "运行中窗口", steps=4)
+        running_conv["status"] = pa.STATUS_RUNNING
+
+        recent_ts = datetime.fromtimestamp(self.clock.now() - 10, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recent_conv = _make_conv("c-recent", "刚输入空闲窗", steps=4)
+        recent_conv["status"] = pa.STATUS_IDLE
+        recent_conv["lastUserInputTime"] = recent_ts
+
+        convs = {"c-run": running_conv, "c-recent": recent_conv}
+        cli = FakeAntigravityClient(convs, models=_default_models_payload(), steps_seq=[])
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+
+        # 默认忙态放行
+        vr_run = ad.verify_target("c-run")
+        self.assertTrue(vr_run.ok)
+        self.assertEqual(vr_run.candidate.status, "running")
+
+        vr_recent = ad.verify_target("c-recent")
+        self.assertTrue(vr_recent.ok)
+        self.assertEqual(vr_recent.candidate.status, "busy_recent")
+
+        code_run, rec_run = ad.deliver("c-run", "[速答] 插话演练", **self._deliver_opts("c-run", dry_run=True))
+        self.assertEqual(code_run, pa.EXIT_OK)
+        self.assertEqual(rec_run["preStatus"], "running")
+        self.assertIn("busyNotice", rec_run)
+
+        code_recent, rec_recent = ad.deliver("c-recent", "[速答] 刚输入演练", **self._deliver_opts("c-recent", dry_run=True))
+        self.assertEqual(code_recent, pa.EXIT_OK)
+        self.assertEqual(rec_recent["preStatus"], "busy_recent")
+        self.assertIn("busyNotice", rec_recent)
+
+        # 显式传 False 仍保留严格忙态拦截（EXIT_BUSY）
+        vr_strict_run = ad.verify_target("c-run", allow_running=False)
+        self.assertFalse(vr_strict_run.ok)
+        self.assertEqual(vr_strict_run.code, pa.EXIT_BUSY)
+        self.assertEqual(vr_strict_run.reason, "target_running")
+
+        vr_strict_recent = ad.verify_target("c-recent", force_busy=False)
+        self.assertFalse(vr_strict_recent.ok)
+        self.assertEqual(vr_strict_recent.code, pa.EXIT_BUSY)
+        self.assertEqual(vr_strict_recent.reason, "busy_recent_input")
+
+    def test_12_running_http200_no_step_yet_returns_queued_without_verified(self) -> None:
+        running_conv = _make_conv("c-run", "运行中排队窗口", steps=4)
+        running_conv["status"] = pa.STATUS_RUNNING
+        cli = FakeAntigravityClient(
+            {"c-run": running_conv},
+            models=_default_models_payload(),
+            steps_seq=[{"offset": 0, "stepCount": 4, "steps": []}],
+        )
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+
+        code, rec = ad.deliver(
+            "c-run",
+            "[判断] 正在跑时插入的消息",
+            **self._deliver_opts("c-run", wait_for_reply=False, poll_timeout_sec=1.0, poll_interval_sec=0.5),
+        )
+        self.assertEqual(code, pa.EXIT_OK)
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["stage"], "queued")
+        self.assertEqual(rec["status"], "queued")
+        self.assertTrue(rec["resultKnown"])
+        self.assertIs(rec["verified"], False)
+        self.assertIn("get_steps_tail", rec.get("note", ""))
+
+    def test_13_busy_recent_idle_no_step_still_fails_post_verify(self) -> None:
+        recent_ts = datetime.fromtimestamp(self.clock.now() - 10, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recent_conv = _make_conv("c-recent", "刚输入但空闲窗口", steps=4)
+        recent_conv["status"] = pa.STATUS_IDLE
+        recent_conv["lastUserInputTime"] = recent_ts
+        cli = FakeAntigravityClient(
+            {"c-recent": recent_conv},
+            models=_default_models_payload(),
+            steps_seq=[{"offset": 0, "stepCount": 4, "steps": []}],
+        )
+        ad = pa.AntigravityAdapter(client=cli, now_fn=self.clock.now, sleep_fn=self.clock.sleep)
+
+        code, rec = ad.deliver(
+            "c-recent",
+            "[判断] 空闲窗未落盘必须报核验失败",
+            **self._deliver_opts("c-recent", wait_for_reply=False, poll_timeout_sec=1.0, poll_interval_sec=0.5),
+        )
+        self.assertEqual(code, pa.EXIT_DELIVER_VERIFY_FAIL)
+        self.assertFalse(rec["ok"])
+        self.assertEqual(rec["stage"], "post_verify")
+        self.assertEqual(rec["reason"], "step_count_unchanged")
 
 
 class TestAskCardNewWindow(unittest.TestCase):
@@ -430,12 +539,12 @@ class TestAskCardNewWindow(unittest.TestCase):
         fake_adapter = mock.Mock()
         fake_adapter.deliver.return_value = (0, {"ok": True, "status": "consumed"})
         buf = io.StringIO()
-        with mock.patch.object(ask_card, "porta_groups", return_value=self._existing_groups()), \
+        with mock.patch.object(ask_card, "antigravity_groups", return_value=self._existing_groups()), \
                 mock.patch.object(ask_card, "choose_from_groups", side_effect=fake_choose), \
                 mock.patch.object(ask_card, "create_conversation", return_value="c-created-1") as m_create, \
-                mock.patch.object(pa, "PortaAdapter", return_value=fake_adapter), \
+                mock.patch.object(pa, "AntigravityAdapter", return_value=fake_adapter), \
                 contextlib.redirect_stdout(buf):
-            code = ask_card.main(["--from-porta", "--send-text", "新建并直投", "--no-wait"])
+            code = ask_card.main(["--from-antigravity", "--send-text", "新建并直投", "--no-wait"])
 
         self.assertEqual(code, 0)
         self.assertEqual(captured_groups[0]["title"], "新建窗口")
@@ -454,10 +563,10 @@ class TestAskCardNewWindow(unittest.TestCase):
             return groups[0]["options"][0]
 
         buf = io.StringIO()
-        with mock.patch.object(ask_card, "porta_groups", return_value=self._existing_groups()), \
+        with mock.patch.object(ask_card, "antigravity_groups", return_value=self._existing_groups()), \
                 mock.patch.object(ask_card, "choose_from_groups", side_effect=fake_choose), \
                 contextlib.redirect_stdout(buf):
-            code = ask_card.main(["--from-porta", "--no-new"])
+            code = ask_card.main(["--from-antigravity", "--no-new"])
 
         self.assertEqual(code, 0)
         self.assertEqual(len(captured_groups), 1)
@@ -472,11 +581,11 @@ class TestAskCardNewWindow(unittest.TestCase):
             return groups[0]["options"][0]
 
         buf = io.StringIO()
-        with mock.patch.object(ask_card, "porta_groups", return_value=[]), \
+        with mock.patch.object(ask_card, "antigravity_groups", return_value=[]), \
                 mock.patch.object(ask_card, "choose_from_groups", side_effect=fake_choose), \
                 mock.patch.object(ask_card, "create_conversation", return_value="c-custom-1") as m_create, \
                 contextlib.redirect_stdout(buf):
-            code = ask_card.main(["--from-porta", "--new-workspace", custom_ws])
+            code = ask_card.main(["--from-antigravity", "--new-workspace", custom_ws])
 
         self.assertEqual(code, 0)
         self.assertIn(custom_ws, captured_groups[0]["options"][0]["description"])
@@ -484,11 +593,11 @@ class TestAskCardNewWindow(unittest.TestCase):
 
     def test_create_conversation_failure_returns_5_without_deliver(self) -> None:
         fake_adapter = mock.Mock()
-        with mock.patch.object(ask_card, "porta_groups", return_value=self._existing_groups()), \
+        with mock.patch.object(ask_card, "antigravity_groups", return_value=self._existing_groups()), \
                 mock.patch.object(ask_card, "choose_from_groups", side_effect=lambda groups, *a, **kw: groups[0]["options"][0]), \
                 mock.patch.object(ask_card, "create_conversation", side_effect=OSError("connection refused")), \
-                mock.patch.object(pa, "PortaAdapter", return_value=fake_adapter):
-            code = ask_card.main(["--from-porta", "--send-text", "不应投递"])
+                mock.patch.object(pa, "AntigravityAdapter", return_value=fake_adapter):
+            code = ask_card.main(["--from-antigravity", "--send-text", "不应投递"])
 
         self.assertEqual(code, 5)
         fake_adapter.deliver.assert_not_called()
@@ -511,7 +620,7 @@ class TestNewConversationFirstMessageDelivery(unittest.TestCase):
                             "stepCount": 12,
                             "lastModifiedTime": "2026-12-10T09:00:00Z",
                             "createdTime": "2026-12-10T08:00:00Z",
-                            "workspaces": [{"workspaceFolderAbsoluteUri": "file:///f:/hub"}],
+                            "workspaces": [{"workspaceFolderAbsoluteUri": "file:///x:/demo-hub"}],
                             "annotations": {"title": "正在聊的窗口", "archived": False},
                             "trajectoryMetadata": {"projectId": "proj-hub-1"},
                         }
@@ -543,21 +652,21 @@ class TestNewConversationFirstMessageDelivery(unittest.TestCase):
                 "status": pa.STATUS_IDLE,
                 "stepCount": 0,
                 "createdTime": "2026-12-10T09:10:53Z",
-                "workspaces": [{"workspaceFolderAbsoluteUri": "file:///f:/hub"}],
+                "workspaces": [{"workspaceFolderAbsoluteUri": "file:///x:/demo-hub"}],
                 "annotations": {"archived": False},
-                "trajectoryMetadata": {"projectId": "proj-hub-1", "workspaceUris": ["file:///f:/hub"]},
+                "trajectoryMetadata": {"projectId": "proj-hub-1", "workspaceUris": ["file:///x:/demo-hub"]},
             },
             "new-hub-archived": {
                 "trajectoryId": "traj-new-2",
                 "status": pa.STATUS_IDLE,
                 "stepCount": 0,
                 "createdTime": "2026-12-10T09:08:11Z",
-                "workspaces": [{"workspaceFolderAbsoluteUri": "file:///f:/hub"}],
+                "workspaces": [{"workspaceFolderAbsoluteUri": "file:///x:/demo-hub"}],
                 "annotations": {"archived": True},
-                "trajectoryMetadata": {"projectId": "proj-hub-1", "workspaceUris": ["file:///f:/hub"]},
+                "trajectoryMetadata": {"projectId": "proj-hub-1", "workspaceUris": ["file:///x:/demo-hub"]},
             },
         }
-        adapter = pa.PortaAdapter(client=self._make_client(detail_map), require_whitelist=False)
+        adapter = pa.AntigravityAdapter(client=self._make_client(detail_map), require_whitelist=False)
 
         # 1) 摘要漏项但单窗详情活跃、未归档、人已确认 -> 放行并解析默认模型
         code, info = adapter.deliver(

@@ -16,7 +16,7 @@ from unittest import mock
 
 import _testenv  # makes the tools directory available
 import msg_envelope
-import porta_adapter
+import antigravity_adapter
 import reach_gpt
 import receipt_tri
 import send_codex
@@ -322,14 +322,25 @@ class DeliveryEntryTest(unittest.TestCase):
         self.assertIsNone(state["status"])
         self.assertFalse(state["resultKnown"])
 
+    def test_busy_window_blocks_sync_only_not_queue(self):
+        rollout = self.home / "sessions" / f"rollout-fixture-{FIRST}.jsonl"
+        now = time.time()
+        os.utime(rollout, (now, now))
+        code_q, out_q = self.invoke("--thread", FIRST, "--confirmed", "--mode", "queue", "--dry-run")
+        self.assertEqual(code_q, 0, out_q)
+        self.assertIn("不阻断", out_q)
+        code_s, out_s = self.invoke("--thread", FIRST, "--confirmed", "--mode", "sync", "--dry-run")
+        self.assertEqual(code_s, 7, out_s)
+        self.assertIn("REASON=busy_window", out_s)
+
     def test_wrong_leg_and_direct_transport_are_rejected(self):
-        self.assertEqual(self.invoke("--reply-to", f"porta|local|{FIRST}")[0], 2)
+        self.assertEqual(self.invoke("--reply-to", f"antigravity|local|{FIRST}")[0], 2)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(reach_gpt.main(["--thread", FIRST, "--text", "direct"]), 4)
         self.transport.assert_not_called()
 
 
-class PortaReceiptTest(unittest.TestCase):
+class AntigravityReceiptTest(unittest.TestCase):
     def test_binding_matches_dry_run_and_send_with_return_address(self):
         def candidate(identity, created):
             return SimpleNamespace(id=identity, hostId="local", cwd="fixture", title="Fixture",
@@ -340,7 +351,7 @@ class PortaReceiptTest(unittest.TestCase):
         newer = candidate(SECOND, "2026-01-02T00:00:00Z")
         transport = mock.Mock()
         transport.post_message.return_value = (200, {})
-        adapter = porta_adapter.PortaAdapter(client=transport)
+        adapter = antigravity_adapter.AntigravityAdapter(client=transport)
         adapter.enumerate = mock.Mock(return_value=SimpleNamespace(candidates=[older, newer], ok=True))
         adapter.verify_target = mock.Mock(return_value=SimpleNamespace(ok=True, candidate=newer))
         adapter._inspect_delivery_steps = mock.Mock(return_value={
@@ -371,7 +382,7 @@ class PortaReceiptTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(receipt_tri, "HISTORY", Path(tmp) / "receipts.jsonl"):
-                adapter = porta_adapter.PortaAdapter()
+                adapter = antigravity_adapter.AntigravityAdapter()
                 for code, info, expected in cases:
                     with self.subTest(expected=expected):
                         with mock.patch.object(adapter, "_deliver_impl", return_value=(code, info)), \

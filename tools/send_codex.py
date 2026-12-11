@@ -185,7 +185,7 @@ def _resolve_from_addr(args) -> str:
         elif os.environ.get("CODEX_THREAD_ID"):
             from_addr = msg_envelope.addr("codex", "local", os.environ["CODEX_THREAD_ID"])
         elif os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
-            from_addr = msg_envelope.addr("porta", "antigravity", os.environ["ANTIGRAVITY_CONVERSATION_ID"])
+            from_addr = msg_envelope.addr("antigravity", "antigravity", os.environ["ANTIGRAVITY_CONVERSATION_ID"])
     return from_addr
 
 

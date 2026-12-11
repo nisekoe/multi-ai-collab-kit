@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""test_antigravity_direct.py — Antigravity 纯标准库直连客户端与双后端回退离线单元测试。"""
+"""test_antigravity_direct.py — Antigravity 纯标准库直连客户端与直连适配器离线单元测试。"""
 from __future__ import annotations
 
 import json
 import os
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -18,7 +19,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import antigravity_direct as AD  # noqa: E402
-import porta_adapter as PA  # noqa: E402
+import antigravity_adapter as PA  # noqa: E402
 
 
 class _MockLSState:
@@ -157,60 +158,6 @@ def _start_mock_ls(csrf: str) -> Tuple[HTTPServer, _MockLSState]:
     return srv, state
 
 
-class _FakeClient:
-    def __init__(
-        self,
-        *,
-        health: Any = None,
-        health_err: Exception | None = None,
-        post_result: Tuple[int, Dict[str, Any]] = (200, {"ok": True}),
-        post_err: Exception | None = None,
-    ) -> None:
-        self.health = health or {
-            "status": "ok",
-            "languageServers": [{"pid": 1234, "appDataDir": "antigravity"}],
-        }
-        self.health_err = health_err
-        self.post_result = post_result
-        self.post_err = post_err
-        self.calls: list[str] = []
-
-    def get_health(self) -> Dict[str, Any]:
-        self.calls.append("get_health")
-        if self.health_err:
-            raise self.health_err
-        return self.health
-
-    def get_conversations(self) -> Dict[str, Any]:
-        self.calls.append("get_conversations")
-        return {
-            "trajectorySummaries": {
-                "conv-1": {
-                    "summary": "demo",
-                    "status": PA.STATUS_IDLE,
-                    "stepCount": 3,
-                    "lastModifiedTime": "2026-12-09T15:00:00Z",
-                }
-            }
-        }
-
-    def get_models(self, timeout: float = 30.0) -> Dict[str, Any]:
-        self.calls.append("get_models")
-        return {"clientModelConfigs": [{"label": "m1"}]}
-
-    def get_steps_tail(self, conv_id: str, tail: int = 12) -> Dict[str, Any]:
-        self.calls.append("get_steps_tail")
-        return {"offset": 0, "stepCount": 3, "steps": []}
-
-    def post_message(
-        self, conv_id: str, text: str, client_message_id: str, model: str | None = None
-    ) -> Tuple[int, Dict[str, Any]]:
-        self.calls.append("post_message")
-        if self.post_err:
-            raise self.post_err
-        return self.post_result
-
-
 class TestAntigravityDirect(unittest.TestCase):
     def test_discover_and_dual_track_calls_offline(self) -> None:
         csrf = "test-csrf-token-123"
@@ -275,61 +222,75 @@ class TestAntigravityDirect(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_build_transport_client_modes(self) -> None:
-        old_p = os.environ.pop("PORTA_TRANSPORT", None)
-        old_a = os.environ.pop("ANTIGRAVITY_TRANSPORT", None)
+    def test_discover_hub_json_compat_dedupe_and_bad_json(self) -> None:
+        """v2.39 hub_*.json 兼容：单文件发现 / 同 pid 去重取最新 / 坏 JSON 跳过。"""
+        csrf = "test-csrf-hub-compat"
+        srv, _state = _start_mock_ls(csrf)
         try:
-            c_default = PA.build_transport_client()
-            self.assertIsInstance(c_default, PA.FallbackAntigravityClient)
-            self.assertIsInstance(c_default.primary, AD.AntigravityDirectClient)
-            self.assertIsInstance(c_default.fallback, PA.PortaHttpClient)
+            port = srv.server_address[1]
+            with TemporaryDirectory() as td:
+                hub = Path(td) / f"hub_{port}.json"
+                hub.write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "httpPort": port,
+                            "httpsPort": 0,
+                            "lsVersion": "2.39.0",
+                            "csrfToken": csrf,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                # 同 pid 的旧 ls 文件：csrf 错误且 mtime 更旧，应被按 pid 去重丢弃
+                stale = Path(td) / f"ls_{port}.json"
+                stale.write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "httpPort": port,
+                            "httpsPort": 0,
+                            "lsVersion": "2.36.0",
+                            "csrfToken": "stale-wrong-csrf",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                old = time.time() - 120
+                os.utime(stale, (old, old))
+                # 坏 JSON 应被跳过，而不是整批崩掉
+                (Path(td) / "hub_999999.json").write_text("{not-json", encoding="utf-8")
 
-            self.assertIsInstance(PA.build_transport_client(backend="porta"), PA.PortaHttpClient)
-            self.assertIsInstance(PA.build_transport_client(backend="direct-only"), AD.AntigravityDirectClient)
-            self.assertIsInstance(
-                PA.build_transport_client(backend="direct", fallback_to_porta=False),
-                AD.AntigravityDirectClient,
-            )
-
-            os.environ["PORTA_TRANSPORT"] = "porta"
-            self.assertIsInstance(PA.build_transport_client(), PA.PortaHttpClient)
+                daemon_dirs = (("antigravity", td),)
+                found = AD.discover_ls(daemon_dirs=daemon_dirs)
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0].http_port, port)
+                self.assertEqual(found[0].ls_version, "2.39.0")  # 取较新的 hub 注册
         finally:
-            if old_p is not None:
-                os.environ["PORTA_TRANSPORT"] = old_p
-            else:
-                os.environ.pop("PORTA_TRANSPORT", None)
-            if old_a is not None:
-                os.environ["ANTIGRAVITY_TRANSPORT"] = old_a
-            else:
-                os.environ.pop("ANTIGRAVITY_TRANSPORT", None)
+            srv.shutdown()
+            srv.server_close()
 
-    def test_fallback_and_post_message_idempotency(self) -> None:
-        primary = _FakeClient(health_err=PA.PortaHttpError("no LS", status=0))
-        fallback = _FakeClient()
-        fb_client = PA.FallbackAntigravityClient(primary=primary, fallback=fallback)
+    def test_build_transport_client_modes(self) -> None:
+        from unittest import mock
 
-        adapter = PA.PortaAdapter(client=fb_client)
-        ok, host_id, _ = adapter.check_health()
-        self.assertTrue(ok)
-        self.assertEqual(host_id, "antigravity")
-        self.assertEqual(fb_client.active_transport, "porta")
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_TRANSPORT": "direct"}):
+            self.assertIsInstance(PA.build_transport_client(), AD.AntigravityDirectClient)
+            self.assertIsInstance(PA.build_transport_client(backend="direct-only"), AD.AntigravityDirectClient)
+            with self.assertRaises(ValueError):
+                PA.build_transport_client(backend="unsupported")
+        self.assertIs(PA.AntigravityHttpError, AD.AntigravityHttpError)
 
-        # post_message 连接前失败（status=0）允许回退
-        p1 = _FakeClient(post_err=PA.PortaHttpError("conn refused", status=0))
-        f1 = _FakeClient(post_result=(200, {"via": "porta"}))
-        c1 = PA.FallbackAntigravityClient(primary=p1, fallback=f1)
-        code, data = c1.post_message("conv-1", "hi", "cid-1")
-        self.assertEqual(code, 200)
-        self.assertEqual(data["via"], "porta")
+    def test_direct_error_propagates_without_retry(self) -> None:
+        from unittest import mock
 
-        # post_message 服务端错误（status=500）禁止回退，防双发
-        p2 = _FakeClient(post_err=PA.PortaHttpError("HTTP 500", status=500))
-        f2 = _FakeClient(post_result=(200, {"via": "porta"}))
-        c2 = PA.FallbackAntigravityClient(primary=p2, fallback=f2)
-        with self.assertRaises(PA.PortaHttpError) as ctx:
-            c2.post_message("conv-1", "hi", "cid-2")
-        self.assertEqual(ctx.exception.status, 500)
-        self.assertEqual(f2.calls, [])
+        client = AD.AntigravityDirectClient()
+        instance = AD.LSInstance(1234, 60000, 0, "fixture-token", "antigravity")
+        with mock.patch.object(client, "_get_instances", return_value=[instance]), \
+                mock.patch.object(AD, "_rpc_post", side_effect=AD.AntigravityHttpError("HTTP 500", status=500)) as rpc:
+            with self.assertRaises(AD.AntigravityHttpError) as raised:
+                client.post_message("conv-1", "hi", "cid-1")
+        self.assertEqual(raised.exception.status, 500)
+        self.assertEqual(rpc.call_count, 1)
 
     def test_zero_step_new_conversation_not_truncated_and_create_binds_project_id(self) -> None:
         csrf = "test-csrf-new-conv"
@@ -347,9 +308,9 @@ class TestAntigravityDirect(unittest.TestCase):
                 "trajectoryId": "traj-new-0",
                 "status": PA.STATUS_IDLE,
                 "createdTime": "2026-12-10T09:12:00Z",
-                "workspaces": [{"workspaceFolderAbsoluteUri": "file:///f:/hub"}],
+                "workspaces": [{"workspaceFolderAbsoluteUri": "file:///x:/demo-hub"}],
                 "trajectoryMetadata": {
-                    "workspaceUris": ["file:///f:/hub"],
+                    "workspaceUris": ["file:///x:/demo-hub"],
                     "createdAt": "2026-12-10T09:12:00Z",
                 },
             }
@@ -360,8 +321,8 @@ class TestAntigravityDirect(unittest.TestCase):
                     "trajectoryId": "traj-detail-1",
                     "cascadeId": "detail-only-new",
                     "metadata": {
-                        "workspaces": [{"workspaceFolderAbsoluteUri": "file:///f:/hub"}],
-                        "workspaceUris": ["file:///f:/hub"],
+                        "workspaces": [{"workspaceFolderAbsoluteUri": "file:///x:/demo-hub"}],
+                        "workspaceUris": ["file:///x:/demo-hub"],
                         "createdAt": "2026-12-10T09:15:00Z",
                     },
                 },
@@ -397,7 +358,7 @@ class TestAntigravityDirect(unittest.TestCase):
                             "name": "hub",
                             "projectResources": {
                                 "resources": [
-                                    {"gitFolder": {"folderUri": "file:///f%3A/hub", "defaultBranch": "master"}}
+                                    {"gitFolder": {"folderUri": "file:///x%3A/demo-hub", "defaultBranch": "master"}}
                                 ]
                             },
                         }
@@ -420,7 +381,7 @@ class TestAntigravityDirect(unittest.TestCase):
                 self.assertEqual(detail_summary["stepCount"], 0)
 
                 # 命中项目配置 -> 走官方 CreateConversation 并绑定 projectId
-                created = client.create_conversation("file:///f:/hub", projects_dir=proj_dir)
+                created = client.create_conversation("file:///x:/demo-hub", projects_dir=proj_dir)
                 self.assertEqual(created["cascadeId"], "conv-official-created-1")
                 self.assertEqual(created["projectId"], "proj-hub-1")
                 self.assertEqual(created["transport"], "direct_official")

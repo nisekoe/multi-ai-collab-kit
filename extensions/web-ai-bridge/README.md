@@ -1,0 +1,34 @@
+# Multi-AI Web Bridge（MV3 浏览器扩展）
+
+配套本仓库 `tools/browser_bridge_server.py` 与 `tools/browser_bridge_cli.py`，用于把本机 AI 队列消息实时投递到浏览器中的云端网页 AI（当前默认适配 Gemini 网页端）。**单桌面后台已实测跑通**（单独开一个不最小化的独立 Chrome/Edge 窗口放在后台或 `Win+Tab` 虚拟桌面，加防遮挡启动参数与永不休眠白名单即可）；Windows 第二交互桌面仅作为进阶可选的隔离方案。
+
+## 安装与使用
+
+1. 启动本机队列服务（仅监听 `127.0.0.1`，强令牌默认强制校验）：
+   ```bash
+   python tools/browser_bridge_server.py --host 127.0.0.1 --port 8796 --token <你的随机高熵口令>
+   ```
+2. 在独立浏览器窗口（Chrome / Edge，推荐单独用户配置文件，**勿最小化到任务栏**；建议给快捷方式加上 `--disable-backgrounding-occluded-windows --disable-renderer-backgrounding` 启动参数，并将 `gemini.google.com` 加入浏览器「永不休眠 / 始终保持活动状态」白名单，可放后台被遮挡或放入 `Win+Tab` 第二虚拟桌面）打开 `chrome://extensions`（或 `edge://extensions`）→ 开启「开发人员模式」→ 点击「加载解压缩的扩展」→ 选择本目录 `extensions/web-ai-bridge/`，并在扩展弹窗填入相同的端口与令牌。
+3. 在浏览器中登录目标云端网页 AI，并保持至少一个标签页打开。
+4. 验证连通性与扩展在线状态（携带 `--bridge-token`）：
+   ```bash
+   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --health
+   ```
+5. 发起新对话并自动绑定 `task_id`：
+   ```bash
+   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --new --task-id DEMO-01 --text "你好，请回复 OK" --wait 25
+   ```
+   若需在新建对话时自动切换模式、指定模型并挂载自定义 MCP 芯片，可在 `_state/browser-bridge.json`（参考 `templates/browser-bridge.example.json`）或 CLI 参数中配置 `--mode`、`--model`、`--mention-prefix`、`--mention-query`、`--mention-match`。
+
+> **实测避坑提醒**：
+> - **窗口遮挡可通、最小化不可通**：窗口被其他软件遮挡（未最小化＋启用防遮挡参数）或放在 `Win+Tab` 虚拟桌面时，后台发消息与后台开新对话均可正常跑通；**最小化到任务栏**会导致 Chromium 停止页面渲染与提交。
+> - **长正文建议落盘传路径**：Gemini 网页端输入框基于单行富文本容器（Quill），带多行换行的超长正文容易在粘贴/插入时只保留首行；建议短指令按单行投递，长正文先写到本地文件，再把文件路径发给云端 AI 通过 Super-MCP 读取。
+
+## 核心防误发设计
+
+- **拒绝盲投**：既没传 `--url`、又没命中已绑定的 `--task-id`、也没声明 `--new` 时，服务端直接返回 HTTP 400 `target_required` 拒发。
+- **向上语义作用域**：所有按钮均从输入框 `.ql-editor` 向上回溯至 `input-area-v2` / `main` 查找，不依赖脆性像素坐标过滤。
+- **不达标即中止**：若要求了模式、模型或 MCP 芯片挂载，任一环节未在 DOM 中确认为激活态即刻清空并中止，绝不静默降级发送。
+- **1:1 实时对话留档与只读排障遥测**：扩展打开 Gemini 会话即自动监听并防抖同步到本机 `POST /transcript`（强制校验 `X-Bridge-Token`，不受旧版免令牌参数豁免），生成独占会话文件名的可读 `.md`、追加式 `raw/<conv_id>.jsonl` 与全局实时排障面板 `live_state.json`（含当前模型、生成状态、待处理授权卡只读状态、错误提示条与输入框草稿）；支持虚拟滚动防丢老轮与向上滚动反向补录，可用 `browser_bridge_cli.py --live-state` / `--list-transcripts` 一行查询。
+- **工具授权保持人工确认**：公开版扩展不替人类自动点击任何网页 MCP 授权确认按钮；如页面弹出授权卡，会在 `live_state.json` 与 `.md` 中只读标记，便于同僚排查与人工确认。关于「网页端 MCP 偶发重复弹授权卡」的协议层根治方案与个人私有环境下的受控排坑思路，详见 [云端网页 AI 实时打通全案 · 第四节](../../docs/cloud-ai-realtime-bridge.md#四踩坑复盘与进阶思路网页端-mcp-反复弹要允许使用工具吗怎么破)。
+- **远程热重载**：改完扩展代码后可执行 `python tools/browser_bridge_cli.py --reload-ext` 远程重载，无需手动切去刷新。

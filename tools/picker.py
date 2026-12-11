@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """picker.py — Unified window-picker orchestrator (three legs -> one card).
 
-Wires the per-leg adapters (codex_picker_adapter / porta_adapter; harbor deferred)
+Wires the per-leg adapters (codex_picker_adapter / antigravity_adapter; harbor deferred)
 into the leg-agnostic core (window_picker): gather -> select/keyword -> card -> dispatch.
-Single-writer integration by desktop_bot from GPT (codex) / review_bot (Porta) tested drafts.
+Single-writer integration by desktop_bot from GPT (codex) / review_bot (Antigravity) tested drafts.
 
 Design: 内部设计文档（略）. Core invariant: NEVER guess.
 Read-only by default; dispatch dry_run=True unless explicitly armed.
@@ -55,16 +55,16 @@ def enumerate_codex(registry_path=None) -> tuple[list, bool, str]:
     return [_core_from_dict(r) for r in res.get("candidates", [])], bool(res.get("truncated")), err
 
 
-def enumerate_porta() -> tuple[list, bool, str, str]:
+def enumerate_antigravity() -> tuple[list, bool, str, str]:
     """返回 (rows, truncated, error, host_id)——host 取自提供列表的同一次 EnumerateResult
     （GPT桥复审#5：不得借第二次健康检查把 A 的空结果标成覆盖 B）。"""
     try:
-        import porta_adapter as pa
+        import antigravity_adapter as pa
     except Exception as exc:  # noqa: BLE001
-        return [], False, "porta_adapter_import:%s" % type(exc).__name__, ""
-    res = pa.PortaAdapter().enumerate()
+        return [], False, "antigravity_adapter_import:%s" % type(exc).__name__, ""
+    res = pa.AntigravityAdapter().enumerate()
     if not res.ok:
-        return [], False, res.error or "porta_unhealthy", getattr(res, "hostId", "") or ""
+        return [], False, res.error or "antigravity_unhealthy", getattr(res, "hostId", "") or ""
     return [_core_from_obj(c) for c in res.candidates], res.truncated, "", res.hostId or ""
 
 
@@ -95,16 +95,16 @@ def gather_with_status(registry_path=None) -> dict:
                          "error": "codex_enumerate:%s:%s" % (type(exc).__name__, exc),
                          "hosts": [], "roles": []}
     try:
-        rows, trunc, err, enum_host = enumerate_porta()
+        rows, trunc, err, enum_host = enumerate_antigravity()
         ok = not err
         # 覆盖只认提供列表的同一次枚举元数据（GPT桥复审#5）：空结果＝该host权威空，不借二次健康检查
         hosts = [enum_host] if (ok and enum_host) else sorted({c.hostId for c in rows if getattr(c, "hostId", "")})
-        legs["porta"] = {"ok": ok, "truncated": bool(trunc), "error": err or "",
+        legs["antigravity"] = {"ok": ok, "truncated": bool(trunc), "error": err or "",
                          "hosts": hosts if ok else [], "roles": ["peer"] if ok else []}
         cands.extend(rows)
     except Exception as exc:  # noqa: BLE001
-        legs["porta"] = {"ok": False, "truncated": False,
-                         "error": "porta_enumerate:%s:%s" % (type(exc).__name__, exc),
+        legs["antigravity"] = {"ok": False, "truncated": False,
+                         "error": "antigravity_enumerate:%s:%s" % (type(exc).__name__, exc),
                          "hosts": [], "roles": []}
     # harbor 标题源待 DSH 重启批（v1.0 §12）：stub＝未查询，不得据缺席标 stale
     rows, trunc, err = enumerate_harbor()
@@ -135,9 +135,9 @@ def card_grouped(scroll_cap: int = 60) -> dict:
 def dispatch(candidate: wp.UnifiedCandidate, text: str, peer_agent: str = "desktop_bot",
              dry_run: bool = True) -> tuple[int, dict]:
     """Route a selected candidate to its leg. dry_run=True reports the route only."""
-    if candidate.leg == "porta":
-        import porta_adapter as pa
-        return pa.PortaAdapter().deliver(candidate.id, text, peer_agent=peer_agent, dry_run=dry_run)
+    if candidate.leg == "antigravity":
+        import antigravity_adapter as pa
+        return pa.AntigravityAdapter().deliver(candidate.id, text, peer_agent=peer_agent, dry_run=dry_run)
     if candidate.leg == "codex":
         # GPT verify 清单 #5/#6：统一调用层接工作区授权＋提交前用新快照复验同一键
         import codex_picker_adapter as cxa
@@ -268,8 +268,8 @@ def dispatch_for_slot(*, candidate: wp.UnifiedCandidate, text: str, dry_run: boo
     """编排层 dispatch_fn 关键字契约（调度层契约v0.3 §一.4/8，2026-11-22）。
 
     各腿真投＋可核验 DeliveryEvidence（payload["delivery_evidence"]，仅真判达时出现）：
-    - porta：deliver 正文指纹＋step增长判达（stage verified/delivered_running ∧ matchedBodyFingerprint）
-      → evidence_type=porta_verified_step，message_id=clientMessageId。
+    - antigravity：deliver 正文指纹＋step增长判达（stage verified/delivered_running ∧ matchedBodyFingerprint）
+      → evidence_type=antigravity_verified_step，message_id=clientMessageId。
     - codex：commit_codex 真投 → 读 reach_gpt 回执（与 reach_gpt:110 同一 resolve 口径）「正文进了」=True
       → evidence_type=codex_reach_gpt_verified，message_id=回执引用（at＋thread 唯一定位该记录）。
       exit5＋已landed＝送达在跑（勿重投），归一为 ok；exit5＋未landed＝瞬时失败（编排层 need_evidence）。
@@ -280,10 +280,10 @@ def dispatch_for_slot(*, candidate: wp.UnifiedCandidate, text: str, dry_run: boo
     import json as _json
     import time as _time
     leg = candidate.leg
-    if leg == "porta":
-        import porta_adapter as pa
-        tkey = ["porta", candidate.hostId, candidate.id]
-        adapter = pa.PortaAdapter()
+    if leg == "antigravity":
+        import antigravity_adapter as pa
+        tkey = ["antigravity", candidate.hostId, candidate.id]
+        adapter = pa.AntigravityAdapter()
         sel_role = (candidate.role or "").strip()
         # None=未提供约束（回落候选cwd）；""=显式选窗空约束（参加比较，GPT终审）
         eff_cwd = expected_cwd if expected_cwd is not None else (candidate.cwd or "")
@@ -292,46 +292,46 @@ def dispatch_for_slot(*, candidate: wp.UnifiedCandidate, text: str, dry_run: boo
             try:
                 er = adapter.enumerate()
             except Exception as exc:  # noqa: BLE001
-                return (wp.EXIT_ENV, {"ok": False, "leg": "porta", "target_key": tkey,
+                return (wp.EXIT_ENV, {"ok": False, "leg": "antigravity", "target_key": tkey,
                                       "reason": "reverify_error:%s" % type(exc).__name__})
             if not er.ok:
-                return (wp.EXIT_ENV, {"ok": False, "leg": "porta", "target_key": tkey,
-                                      "reason": "porta_unhealthy", "detail": er.error or ""})
+                return (wp.EXIT_ENV, {"ok": False, "leg": "antigravity", "target_key": tkey,
+                                      "reason": "antigravity_unhealthy", "detail": er.error or ""})
             fresh = next((c for c in er.candidates if c.id == candidate.id), None)
             if fresh is None:
                 if er.truncated:
                     # 截断缺席非权威（GPT桥复审#5）：待补证据，不得标 stale
-                    return (wp.EXIT_ENV, {"ok": False, "leg": "porta", "target_key": tkey,
-                                          "reason": "porta_truncated", "note": "枚举截断，缺席不权威"})
+                    return (wp.EXIT_ENV, {"ok": False, "leg": "antigravity", "target_key": tkey,
+                                          "reason": "antigravity_truncated", "note": "枚举截断，缺席不权威"})
                 if er.hostId and candidate.hostId and er.hostId != candidate.hostId:
                     # 异host空结果不覆盖已选host，缺席不权威（GPT第三轮#3）：待补证据
-                    return (wp.EXIT_ENV, {"ok": False, "leg": "porta", "target_key": tkey,
-                                          "reason": "porta_host_uncovered", "enum_host": er.hostId,
+                    return (wp.EXIT_ENV, {"ok": False, "leg": "antigravity", "target_key": tkey,
+                                          "reason": "antigravity_host_uncovered", "enum_host": er.hostId,
                                           "note": "枚举只覆盖其他host，未覆盖已选host，缺席不权威"})
-                return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "porta", "target_key": tkey,
+                return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "antigravity", "target_key": tkey,
                                               "reason": "no_local_record"})
             if fresh.hostId != candidate.hostId:
-                return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "porta", "target_key": tkey,
+                return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "antigravity", "target_key": tkey,
                                               "reason": "host_mismatch", "fresh_host": fresh.hostId})
             if fresh.unusableReason:
                 ur = str(fresh.unusableReason)
                 if ur.startswith("unknown_status"):
                     # 身份/状态未知＝缺证据（GPT桥复审#5），非权威资格变更
-                    return (wp.EXIT_ENV, {"ok": False, "leg": "porta", "target_key": tkey,
+                    return (wp.EXIT_ENV, {"ok": False, "leg": "antigravity", "target_key": tkey,
                                           "reason": "identity_missing", "detail": ur})
-                return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "porta", "target_key": tkey,
+                return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "antigravity", "target_key": tkey,
                                               "reason": ur})
             fresh_role = (fresh.role or "").strip()
             if fresh_role in ("", "unknown") or sel_role in ("", "unknown"):
-                return (wp.EXIT_ENV, {"ok": False, "leg": "porta", "target_key": tkey,
+                return (wp.EXIT_ENV, {"ok": False, "leg": "antigravity", "target_key": tkey,
                                       "reason": "identity_missing", "fresh_role": fresh.role})
             if sel_role != "peer" or fresh_role != sel_role:
-                return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "porta", "target_key": tkey,
+                return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "antigravity", "target_key": tkey,
                                               "reason": "role_mismatch", "fresh_role": fresh.role})
             # 显式空cwd也参加比较（选中空cwd≠无约束，GPT第三轮#2）
             import codex_picker_adapter as cxa
             if cxa.fs_path_key(fresh.cwd or "") != cxa.fs_path_key(eff_cwd):
-                return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "porta", "target_key": tkey,
+                return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "antigravity", "target_key": tkey,
                                               "reason": "cwd_drift"})
         # 完整选中键/角色/选窗cwd传入deliver的POST时刻终验（dry-run同闸，GPT桥复审#2）
         code, payload = adapter.deliver(candidate.id, text, peer_agent=peer_agent, dry_run=dry_run,
@@ -343,11 +343,11 @@ def dispatch_for_slot(*, candidate: wp.UnifiedCandidate, text: str, dry_run: boo
         if not payload.get("ok") and payload.get("stage") in ("verify_target", "final_reverify"):
             rsn = str(payload.get("reason") or "")
             if payload.get("truncated") and rsn in ("not_found", "no_local_record"):
-                payload["reason"] = "porta_truncated"
+                payload["reason"] = "antigravity_truncated"
                 return (wp.EXIT_ENV, payload)
             if (payload.get("hostId") and candidate.hostId and payload["hostId"] != candidate.hostId
                     and rsn in ("not_found", "no_local_record")):
-                payload["reason"] = "porta_host_uncovered"
+                payload["reason"] = "antigravity_host_uncovered"
                 return (wp.EXIT_ENV, payload)
             if rsn.startswith("unknown_status") or rsn == "identity_missing":
                 payload["reason"] = "identity_missing"
@@ -372,15 +372,15 @@ def dispatch_for_slot(*, candidate: wp.UnifiedCandidate, text: str, dry_run: boo
                 and payload.get("stage") in ("verified", "delivered_running")
                 and payload.get("clientMessageId")):
             payload["delivery_evidence"] = {
-                "leg": "porta", "target_key": tkey,
-                "evidence_type": "porta_verified_step",
+                "leg": "antigravity", "target_key": tkey,
+                "evidence_type": "antigravity_verified_step",
                 "message_id": str(payload["clientMessageId"]),
                 "delivered_at": str(payload.get("at") or _dt.datetime.now().astimezone().isoformat(timespec="seconds")),
                 "verified": True, "dry_run": False, "route_only": False,
             }
             return code, payload
         if code == wp.EXIT_OK and payload.get("matchedBodyFingerprint") and not payload.get("matchedClientMessageId"):
-            payload.update({"ok": False, "landed": True, "reason": "porta_step_association_missing",
+            payload.update({"ok": False, "landed": True, "reason": "antigravity_step_association_missing",
                             "note": "正文指纹命中但step消息ID未对上，不产证据；勿重投，人工核验"})
             return (wp.EXIT_ENV, payload)
         return code, payload

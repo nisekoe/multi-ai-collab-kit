@@ -1,0 +1,27 @@
+{
+  "port": 8899,
+  "agentName": "web_agent",
+  "hubRoot": "./my-hub",
+  "defaultCwd": "./my-hub",
+  "workspaceDir": "./my-hub/roles/web_agent/workspace",
+  "promptFile": "./my-hub/roles/web_agent/MAR_PROMPT.md",
+  "marRoot": "./my-hub/mar",
+  "fastCliPath": "",
+  "publicUrl": "",
+  "tunnelMode": "worker",
+  "tunnelToken": "",
+  "workerUrl": "",
+  "tunnelUseProxy": true,
+  "allowAllLocalDrives": false,
+  "allowShellExec": false,
+  "roots": [
+    {
+      "path": "./my-hub",
+      "mode": "rw"
+    }
+  ],
+  "extraAllowedRedirectHosts": [],
+  "allowLegacyMasterToken": false,
+  "clientTokenTtlSec": 2592000,
+  "debugHttp": false
+}

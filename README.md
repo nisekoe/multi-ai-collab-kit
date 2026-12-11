@@ -1,55 +1,76 @@
-# multi-ai-collab-kit
+# multi-ai-collab-kit v1.0.1
 
-> 本地多 AI 跨平台协作的**通用最小核心**（实测跑通桌面端 DSH / IDE Antigravity / CLI Codex 三端互通，可按规范扩展接入更多平台）。
+> **一体化多 AI 协作总套件**：将 **Hub 核心治理框架（原 `multi-ai-rules` / MAR 分层规则同步）** 与 **多端异构 AI 活窗＋云端实时互联工具链** 完整合体——一个仓库搞定「极速搭 Hub → AI 助手自助迁移/建库 → 纳入新平台标准流 → 五端跨平台互联 → 云端网页 AI 实时直连」。
 
-让本机几个**已经开着的**异构 AI 窗口互相发消息、选窗确认、核验送达的一套轻量机制工具与配置模板：**可视化选窗防误投 ＋ 三端活窗投递 ＋ ORIGIN 信任边界 ＋ 四态回执 ＋ 确定性安装与规则同步**。
+实测跑通 **桌面端 DSH / IDE Antigravity / Codex 桌面端 / 网页版 Gemini** 四类异构平台实时协同（其他平台如 Cursor、Claude Code、ChatGPT 等扩展参考思路见 [新平台接入标准工作流](docs/new-platform-onboarding.md)），并保留异步云盘门铃与只读知识包作为兜底备选；**不必全装，按需启用任意两端即可工作**。
 
-> 跨 Coding Agent 互联社区已有不少优秀开源先例（如 [cospan](https://github.com/keli-wen/cospan)、[dsh-baton](https://github.com/JialaoLiu/dsh-baton) 等，均 MIT）。本仓库聚焦贴合日常桌面现成窗口习惯的通用最小内核，不含绑定单一作者习惯的重型工作流。
+> 跨 Agent 互联与规则同步社区已有不少优秀开源先例（如 [cospan](https://github.com/keli-wen/cospan)、[dsh-baton](https://github.com/JialaoLiu/dsh-baton)、[rulesync](https://github.com/dyoshikawa/rulesync) 等）。本套件聚焦“把日常桌面上已经开着的异构窗口＋云端网页 AI 管在同一套规则与防误投秩序下”，不虚构对比定论，所有机制均有离线自动化测试与实机验证依据。
 
 ---
 
-## 快速开始
+## 快速开始（3 分钟立起 Hub 核心区）
 
-下载 [Release 附件](https://github.com/nisekoe/multi-ai-collab-kit/releases) 并解压，或从 Git 克隆。使用 Python 3.10+，在工具目录执行：
+使用 Python 3.10+（核心模块纯标准库、零第三方依赖；本地 MCP 桥接需要 Node.js 20+）：
 
 ```bash
+# 1. 跑全量离线自检（零触碰真实工作区）
 python run_tests.py
-python init_hub.py ./my-hub
-python tools/init_rules.py --root ./my-hub
+
+# 2. 一键初始化完整 Hub 核心区（含 MAR 规则库、历史区、角色区、共享账本与 AI 开机引导）
+python init_hub.py ./my-hub --profile full --owner "你的称呼"
+
+# 3. 验证 MAR 规则同步与通道配置
+python tools/mar.py --root ./my-hub/mar status
+python tools/mar.py --root ./my-hub/mar sync --write
 python tools/channel_params.py
 ```
 
-`init_hub.py` 会在 `./my-hub` 下创建最小运行目录（`_state/`、`_local/`）、通用通道配置模板 `_state/通道.json` 和 `AGENTS.md`；`init_rules.py` 将核心协作纪律幂等写入 `AGENTS.md`；`channel_params.py` 离线校验通道配置。
+随后打开你平时最顺手的主力 AI 助手，把下面这句话复制发给它，让它结合你电脑的真实环境完成**从零搭建**或**存量资料迁移**：
 
-也可在虚拟环境安装为命令行工具：`python -m pip install .`，之后可从任意目录运行 `mack-init-hub` 和 `mack-init-rules`。
+```text
+请先阅读 ./my-hub/AI-BOOTSTRAP.md，先只读盘点我目前的工具、旧笔记/历史资料和正在使用的 AI 客户端，给出「从零搭建」或「存量迁移」的定制方案，经我确认后再动手落盘。
+```
+
+> 若只需轻量化跨窗传话工作根（不启用完整 MAR 目录），仍可用 `python init_hub.py ./my-hub`（默认 `--profile minimal`，向后 100% 兼容）。
+>
+> **两种分发成品覆盖面**：
+> - **Python wheel（`python -m pip install .`）**：包含核心 Python CLI（`mack-init-hub`、`mack-mar`、`mack-onboard`、`mack-send`、`mack-browser-bridge`、`mack-browser-send`）及内置 Hub/MAR 模板；
+> - **完整源码包（`kit-1.0.1.zip` / `git clone`）**：在 Python CLI 之外，完整包含 Node.js Super-MCP（`tools/local_mcp_bridge/`）、Chrome/Edge 扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）与 Windows 第二桌面脚本（`extras/second-desktop/`）。
 
 ---
 
-## 一、核心能力（通用最小核心）
+## 一、v1.0.1 五大核心能力
 
-1. **可视化选窗与防误投**
-   - 本机常驻轻量卡片服务 `tools/card_service.py`（默认端口 `8790`），在存在多个候选或新窗口时由用户点选确认，绝不按“最近活跃窗口”盲猜。
-   - Codex 投递统一走 `tools/send_codex.py`：支持现场选窗（`--ask`）、复用任务选择（`--task`）和按完整回程地址原路回复；配置与预演见 [卡片服务接入](docs/setup-card-service.md)。
-   - 已归档会话、受保护工作区、选定后目录漂移的目标一律拒投；目标正忙或上一轮中断时不盲目排队。详见 [投递闸覆盖范围](docs/gate-coverage.md)。
-2. **三端活窗桥接**
-   - **Codex（正统直投主路）**：`codex_direct.py`（一键新建持久对话＋直投首条＋桌面同 ID 打开＋原子占位防重投，内置 Windows 关闭 UAC / High 令牌下的 Medium 受限令牌降权）＋ `send_codex.py` / `reach_gpt.py`（默认 `--mode queue` 非阻塞插入式追加并唤醒桌面端，`--mode sync` 作兜底）＋ `codex_draft.py`（原前台草稿方案作创建前环境失败备用）；详见 [Codex 投递方式](docs/codex-delivery.md)
-   - **IDE Antigravity（纯 Python 直连）**：`antigravity_direct.py` ＋ `porta_adapter.py`（默认零常驻直连本机 Antigravity Language Server，动态对齐原生 `ideName/ideVersion` 指纹并并发限时探活，保留可选 `PORTA_TRANSPORT=porta` 回退兼容；空闲起回合、忙态拒收 exit 7；支持空窗自动解析默认模型与 `ERROR_MESSAGE` 拦截，退出码 `8`/`9` 与已知边界见 [投递闸覆盖范围](docs/gate-coverage.md)）＋ `ask_card.py --from-porta`（卡片内支持直接新建窗口与一步直投）
-   - **桌面端 DSH（Harbor，默认插入式 `steer`）**：`reach_dsh.py`（默认 `--mode steer`）/ `channel_params.py` / `session_identity.py` / `delivery_receipt.py` ＋ 宿主插件 [plugins/dsh-plugin-harbor](plugins/dsh-plugin-harbor)（透传 `steer`，仅冷会话触发 `resolveAgent`）
-   - 不必三端全装，只用其中任意两端也可独立工作。
-3. **ORIGIN 信任边界与消息信封**
-   - `origin_envelope.py` / `msg_envelope.py` 为跨 Agent 消息加上去重信封与首行信任标签：
-     ```text
-     [ORIGIN peer_agent=planner_bot | trust=peer_only | no_irreversible_approval]
-     ```
-   - 明确声明：**同事 AI 的请求绝不等于用户本人对删除、公网外发、付费等不可逆操作的批准**。
-4. **四态回执（以证据为准）**
-   - `receipt_tri.py` 将投递结果严格区分为 `refused`、`queued`、`consumed`、`unknown`，只有正文进入目标会话的证据才算送达，不把“退出码 0”冒充送达。
-5. **确定性安装与规则校验**
-   - `paths.py` 提供零硬编码寻根与库外凭据隔离（`secrets_dir`）；`init_rules.py` 幂等同步 `rules/core.md` 并支持 `--check` 防漂移校验。
-6. **异步远端 AI 桥接、只读知识包与反向弹卡唤醒（v0.9.0 新增）**
-   - `remote_bridge.py` + `smtp_bell.py`：面向无法直连本机端口的云端/网页端 AI，提供云盘任务包（`AI-Handoff`）＋极短邮件门铃＋WAL/IMAP 核验＋`collect` 归档闭环，详见 [异步远端 AI 桥接](docs/remote-bridge.md)。
-   - `context_pack.py`：面向云端 AI 的确定性只读知识包生成器，内置双视图隐私脱敏扫描与不可变版本发布，详见 [只读知识包](docs/context-pack.md)。
-   - `remote_doorbell.py`：监听 `outbox/` 回件精准回叫原发起窗，并在 `_direct/` 无地址主动来件时弹出三端分组选窗卡片，详见 [云盘反向唤醒与三端主动弹卡](docs/remote-doorbell.md)。
+### 1. Hub 核心区一键部署 ＋ AI 引导搭建/迁移（整合原 `multi-ai-rules`）
+- 内置完整 **MAR 规则同步引擎**（`tools/mar.py` + `tools/mar_core.py` + `bin/mar.cmd`）：常驻核心规矩压在千字以内，其余拆成按需读取的场景包（投递/收工/查找）；改一处 `mar bump` 自动生成净差异，`mar sync --write` 一键同步全队；AI 互改规则/角色卡经 `mar patch`（锁死 `PROTECTED` 身份段、写前快照、`mar rollback` 一键撤回）；`mar scan` / `mar find` 统一索引历史库与工具库。
+- 随根目录自动落地 `AI-BOOTSTRAP.md`，教你的 AI 助手先只读盘点再按你的实际情况定制落地，详见 [Hub 部署与迁移指南](docs/hub-bootstrap-and-migration.md)。
+
+### 2. 纳入新平台的标准 7 步工作流
+- 提供一键脚手架 **`tools/onboard_platform.py`**，一条命令为新接入的 AI 平台建独立平行工作区（`roles/<id>/workspace/{notes,review,draft,outbox_msgs}`）、带 `PROTECTED` 保护段与 `MAR` 注入槽的角色卡（`profile.md`）、自动登记 `mar/local/hosts.json` 并生成首次握手验收清单：
+  ```bash
+  python tools/onboard_platform.py --root ./my-hub --agent web_reviewer --platform web-ai --display-name "云端审校助手"
+  ```
+- 完整 7 步 SOP 与 4 类平台对照见 [新平台接入标准工作流](docs/new-platform-onboarding.md)。
+
+### 3. 「薄统一门面 ＋ 独立平台适配器」跨平台互联与完整备选矩阵
+- **架构定案**：不把五类异构协议硬揉成大单体，而是新增薄统一门面 **`tools/collab_send.py`** 统一路由、幂等 `ORIGIN` 名牌、`--file` 长正文与 `--dry-run` 预览，底层保留独立、可按需安装且原样透传退出码与证据回执的成熟适配器（旧脚本 100% 保留兼容）：
+  ```bash
+  python tools/collab_send.py --list-platforms
+  python tools/collab_send.py --to codex --new --cwd ./my-project --from-agent planner --file msg.md --dry-run
+  python tools/collab_send.py --to browser --new --task-id T01 --from-agent planner --file msg.md --wait 25
+  ```
+- 详尽的架构评判与全平台主备方案（含 Codex `queue` vs `sync`、`codex_direct` vs `codex_draft`、Windows 关 UAC 降权 Medium 令牌、`socket directory is not private`、interrupted turn 等全量特例）见 [跨平台互联架构与备选方案手册](docs/platform-interconnect-architecture.md) 与 [Codex 投递方式](docs/codex-delivery.md)。
+
+### 4. 云端网页 AI 实时打通套件（Super-MCP ＋ 浏览器桥接 ＋ Windows 第二桌面）
+- **本地 Super-MCP（`tools/local_mcp_bridge/`）**：纯 Node.js（零 npm 依赖）Streamable HTTP + OAuth 2.1（PKCE `S256`）本地服务 ＋ Cloudflare Tunnel / 自托管 Cloudflare Worker WebSocket 反向代理；内置 14 项安全加固（库外密钥隔离、默认白名单目录、写前快照、软删除回收站、本地控制台公网隔离、可吊销独立客户端 Token），详见 [local_mcp_bridge/README.md](tools/local_mcp_bridge/README.md)。**稳定域名备注**：长期对接网页版 Gemini 与扩展协作需要固定不变的 HTTPS 域名，首选免费 Cloudflare Worker（`*.workers.dev`，零域名费且永久固定）或自有域名 Named Tunnel；临时 `trycloudflare.com` Quick Tunnel 重启即换址，仅适合首次尝鲜。
+- **浏览器桥接扩展＋本地队列（`tools/browser_bridge_server.py` + `tools/browser_bridge_cli.py` + `tools/browser_transcript_store.py` + `extensions/web-ai-bridge/`）**：零视觉识图、零抢剪贴板，支持强制跳新窗、向上语义 DOM 自检（模式/模型/MCP `@` 芯片不达标直接拒发）、保信封头正文单行压缩（`--keep-lines` 可选，扩展侧逐行安全写入 Quill 防丢行）、`task_id ↔ 永久网址` 自动绑定、`target_required` 防盲投、只读探针 `--inspect`、远程热重载 `--reload-ext`；内置 **1:1 实时对话留档与只读排障遥测（`live_state.json` + 独占 `.md` + `raw/*.jsonl`，强制令牌校验，支持 `--live-state` / `--list-transcripts`）**，工具授权保持人工确认；**单桌面后台已实测跑通**（单独开一个不最小化的浏览器窗口放后台或 `Win+Tab` 虚拟桌面，建议加 `--disable-backgrounding-occluded-windows --disable-renderer-backgrounding` 启动参数并把 `gemini.google.com` 加入「永不休眠」白名单；窗口被遮挡可通、最小化不可通）。
+- **Windows 第二交互桌面（`extras/second-desktop/`，进阶可选）**：**普通用户无需安装**（单桌面后台浏览器已可直接跑通）；仅适合有重度环境隔离需求或后续桌面级自动化的进阶玩家。利用独立纯净本地账户＋本机回环 `127.0.0.2` RDP 会话，把云端浏览器隔离在后台第二桌面，借助 Windows `127.0.0.1` 跨会话共享实现完全物理级隔离；本仓**不内置第三方二进制**，提供透明 PowerShell 账户/家庭版组策略/体检脚本、详细 AI 可执行排坑指南，以及上游开源多会话工具与可选 Sunshine 串流仓库导航。
+- 全链路总览见 [云端网页 AI 实时打通全案](docs/cloud-ai-realtime-bridge.md)。
+
+### 5. ORIGIN 信任边界、可视化选窗与四态证据回执
+- 跨窗消息首行统一带 `[ORIGIN peer_agent=... | trust=peer_only | no_irreversible_approval]`，明确同僚 AI 绝不替人类批准删除、外发、推送、付费等不可逆操作；
+- 选窗卡片服务 `tools/card_service.py` ＋ `tools/service_ensure.py` 自愈底座防止多窗盲猜串台；
+- 四态回执 `receipt_tri.py`（`refused / queued / consumed / unknown`）只认落盘证据，不把退出码 0 冒充送达。
 
 ---
 
@@ -57,34 +78,29 @@ python tools/channel_params.py
 
 | 目录 / 文件 | 用途 |
 | :--- | :--- |
-| `init_hub.py` / `tools/paths.py` / `tools/safe_write.py` | 极简工作根初始化、零硬编码寻根与库外凭据隔离、原子安全写入 |
-| `rules/core.md` / `tools/init_rules.py` | 通用协作规则正本与确定性幂等安装/校验器 |
-| `tools/card_service.py` / `tools/ask_card.py` / `tools/ensure_card_service.py` | 本机可视化选窗卡片服务与客户端 |
-| `tools/picker.py` / `tools/window_picker.py` | 跨三端统一候选聚合与选窗编排 |
-| `tools/codex_direct.py` / `tools/send_codex.py` / `tools/reach_gpt.py` / `tools/codex_draft.py` / `tools/codex_picker_adapter.py` / `tools/route_policy.py` | Codex 一键直投新建、统一选窗入口、默认 `queue` 投递与唤醒、Medium 降权激活与草稿备用 |
-| `tools/antigravity_direct.py` / `tools/porta_adapter.py` | Antigravity 纯标准库直连客户端（默认，零常驻）与适配器（保留 Porta 可选回退） |
-| `tools/reach_dsh.py` / `tools/channel_params.py` / `tools/session_identity.py` / `tools/delivery_receipt.py` | DSH 桥接腿、通道参数唯一解析、会话身份判别与回执 |
-| `tools/msg_envelope.py` / `tools/origin_envelope.py` / `tools/receipt_tri.py` | 消息去重信封、ORIGIN 信任头与四态回执 |
-| `tools/remote_bridge.py` / `tools/smtp_bell.py` / `tools/remote_doorbell.py` | 异步远端 AI 桥接（Task Bundle + SMTP/IMAP 门铃）与反向唤醒/主动弹卡监听 |
-| `tools/context_pack.py` | 确定性只读知识包生成与双视图脱敏校验 |
-| `tools/make_release.py` | 维护者按 Git 跟踪清单打 ZIP 包并生成 SHA-256 清单 |
-| `plugins/dsh-plugin-harbor/` | DSH 宿主端港湾插件（Node.js，活会话枚举、归档闸与队列投递） |
-| `templates/` | 最小通用模板（`AGENTS.md`、`通道.json`、`cordis.patch.yml`、`.archive-root.json`、`remote-bridge.example.json`、`context-pack.example.json`） |
-| `docs/` | 接入与机制文档（卡片服务、Codex 投递、投递闸覆盖、远端桥接、只读知识包、反向门铃、规则安装、节流、打包发布） |
-| `tests/` / `run_tests.py` | 离线隔离单元测试套件（一条命令跑全量） |
-| `SETUP.md` / `GOVERNANCE.md` / `SANITIZATION.md` | 环境接入指南、协作边界说明与脱敏说明 |
+| `init_hub.py` / `tools/paths.py` / `tools/safe_write.py` | 工作根与完整 Hub 核心区初始化（`--profile minimal\|full`）、零硬编码寻根、库外凭据隔离与原子安全写 |
+| `tools/mar.py` / `tools/mar_core.py` / `bin/mar.cmd` / `templates/hub_mar/` | 整合版 MAR 分层规则引擎（千字核心、场景包、版本握手、防损毁互改、快照回滚、扫描检索） |
+| `tools/onboard_platform.py` / `templates/AI-BOOTSTRAP.md` / `templates/role-profile.example.md` | 新平台标准 7 步接入脚手架、AI 开机引导手册与受保护角色卡模板 |
+| `tools/collab_send.py` | 五端跨平台统一投递门面（薄路由层，底层委托各平台适配器） |
+| `tools/browser_bridge_server.py` / `tools/browser_bridge_cli.py` / `extensions/web-ai-bridge/` | 云端网页 AI 浏览器桥接本地队列服务、CLI 与脱敏 MV3 扩展 |
+| `tools/local_mcp_bridge/` | 脱敏参数化本地 Super-MCP 服务（Node.js 零依赖）＋ Cloudflare Worker WS 反向代理 |
+| `extras/second-desktop/` | Windows 第二交互桌面配置/体检 PowerShell 脚本、`.rdp` 与 Sunshine 守护模板及完整排坑指南 |
+| `tools/codex_direct.py` / `tools/send_codex.py` / `tools/reach_gpt.py` / `tools/codex_draft.py` | Codex 新建直投、选窗统一入口、默认 `queue` 投递与唤醒、UAC 降权与草稿备用 |
+| `tools/antigravity_direct.py` / `tools/antigravity_adapter.py` | Antigravity 纯标准库本机 LS 直连与身份/忙检/投递核验适配器 |
+| `tools/reach_dsh.py` / `tools/channel_params.py` / `tools/dsh_draft.py` / `plugins/dsh-plugin-harbor/` | DSH 桌面端 Harbor 桥接、一键建窗与会话身份识别 |
+| `tools/card_service.py` / `tools/ask_card.py` / `tools/service_ensure.py` / `tools/picker.py` | 本机可视化选窗卡片服务、统一候选聚合与轻量服务自愈 |
+| `tools/remote_bridge.py` / `tools/smtp_bell.py` / `tools/remote_doorbell.py` / `tools/context_pack.py` | 异步远端云盘＋邮件门铃备选通道、反向弹卡唤醒与确定性只读知识包 |
+| `docs/` | 完整专题文档（Hub 部署迁移、新平台 SOP、架构评判与备选矩阵、云端实时桥接、MAR 设计、投递闸等） |
+| `tests/` / `run_tests.py` | 全量离线隔离自动化测试套件 |
 
 ---
 
-## 三、系统局限性与诚实边界
+## 三、诚实边界与脱敏承诺
 
-在正式体验前，请明确以下边界：
-
-1. **需自备宿主客户端与账号**：本仓库只提供本地桥接脚本、插件源码与配置模板，不包含任何大模型账号、API Key 或客户端本体（详见 [SETUP.md](SETUP.md)）。
-2. **平台兼容性边界**：当前实测覆盖 DSH / Antigravity / Codex 三端，尚未对 Claude 平台完成端到端集成测试。
-3. **非“一键全自动编排”**：本工具不内置 Token 成本核算或重型多 Agent 编排引擎，强调把选窗确认权和不可逆操作批准权牢牢留在用户手里。
-4. **脱敏保证**：全仓零个人信息、零本机硬编码路径、零真实凭据、零内部角色名，详见 [SANITIZATION.md](SANITIZATION.md)。
+1. **需自备宿主客户端与账号**：本仓库只提供本地治理脚本、桥接工具、插件/扩展源码与配置模板，不含大模型账号或 API Key（详见 [SETUP.md](SETUP.md)）。
+2. **安全边界声明**：本地 MCP 的路径白名单与命令拦截属于面向个人自托管的**防误操作护栏**，不是操作系统级多租户沙箱；公开版默认关闭全盘访问（`allowAllLocalDrives: false`）与旧主令牌（`allowLegacyMasterToken: false`）。
+3. **零隐私脱敏硬门**：全仓零个人信息、零真实本机用户名/盘符路径、零真实凭据与内部昵称，详见 [SANITIZATION.md](SANITIZATION.md)。
 
 ## 许可
 
-MIT。详见 [LICENSE](LICENSE)。
+MIT。详见 [LICENSE](LICENSE)。（`extras/second-desktop/` 文档所引用的第三方上游工具如 SuperRDP2、RDP Wrapper、Sunshine、Moonlight 均归各自原作者所有，按各自开源协议使用。）

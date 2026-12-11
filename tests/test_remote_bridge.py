@@ -624,7 +624,7 @@ class TestRemoteBridge(unittest.TestCase):
             objective="Verify origin_addr privacy",
             files=[src],
             no_send=True,
-            origin_addr="porta|antigravity|conv-secret-1",
+            origin_addr="antigravity|antigravity|conv-secret-1",
         )
         self.assertTrue(res["ok"])
         res2 = self.bridge.handoff(
@@ -632,14 +632,14 @@ class TestRemoteBridge(unittest.TestCase):
             objective="Verify origin_addr privacy",
             files=[src],
             no_send=False,
-            origin_addr="porta|antigravity|conv-other-2",
+            origin_addr="antigravity|antigravity|conv-other-2",
         )
         self.assertTrue(res2["ok"])
         rows = rb.read_jsonl(self.bridge.handoffs_log)
-        self.assertEqual(rows[-1]["origin_addr"], "porta|antigravity|conv-secret-1")
+        self.assertEqual(rows[-1]["origin_addr"], "antigravity|antigravity|conv-secret-1")
         self.assertTrue(rows[-1]["auto_wake"])
         self.assertNotIn("conv-secret-1", self.bell.sent[-1]["body"])
-        self.assertNotIn("porta|antigravity", self.bell.sent[-1]["body"])
+        self.assertNotIn("antigravity|antigravity", self.bell.sent[-1]["body"])
 
 
 class TestSmtpImapBell(unittest.TestCase):

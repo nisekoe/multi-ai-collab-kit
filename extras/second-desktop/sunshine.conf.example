@@ -1,0 +1,9 @@
+cert = config/credentials/cacert.pem
+credentials_file = config/sunshine_state.json
+file_apps = config/apps.json
+locale = zh
+log_path = config/sunshine.log
+origin_web_ui_allowed = pc
+pkey = config/credentials/cakey.pem
+port = 48989
+sunshine_name = AI-SecondDesktop

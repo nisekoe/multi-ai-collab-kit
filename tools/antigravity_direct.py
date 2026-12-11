@@ -2,9 +2,8 @@
 """antigravity_direct.py — Antigravity Language Server 纯 Python 标准库直连客户端。
 
 定位：
-    替代常驻第三方 Node 代理（Porta），零第三方依赖、零常驻进程，直接与本机
-    Antigravity Language Server 通信，实现与 tools/porta_adapter.py::PortaHttpClient
-    完全同构的 5 个接口：
+    零第三方依赖、零常驻进程，直接与本机 Antigravity Language Server 通信，
+    为适配器提供以下接口：
       - get_health()
       - get_conversations()
       - get_models(timeout=30.0)
@@ -50,13 +49,12 @@ _TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
-try:
-    from porta_adapter import PortaHttpError  # type: ignore
-except Exception:
-    class PortaHttpError(RuntimeError):  # type: ignore
-        def __init__(self, message: str, status: int = 0) -> None:
-            super().__init__(message)
-            self.status = status
+class AntigravityHttpError(RuntimeError):
+    """Language Server HTTP / discovery failure shared with the adapter."""
+
+    def __init__(self, message: str, status: int = 0) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 OFFICIAL_SVC = "product.v1.ConversationService"
@@ -264,9 +262,9 @@ def _rpc_post(
             err_body = exc.read().decode("utf-8", errors="replace")[:300]
         except Exception:
             pass
-        raise PortaHttpError(f"HTTP {exc.code} {service}/{method}: {err_body}", status=exc.code) from exc
+        raise AntigravityHttpError(f"HTTP {exc.code} {service}/{method}: {err_body}", status=exc.code) from exc
     except Exception as exc:
-        raise PortaHttpError(
+        raise AntigravityHttpError(
             f"直连 LS 失败 {scheme}://127.0.0.1:{port}/{service}/{method}: {exc}",
             status=0,
         ) from exc
@@ -277,7 +275,11 @@ def discover_ls(
     probe_timeout: float = 0.45,
     daemon_dirs: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> List[LSInstance]:
-    """扫描 daemon/ls_*.json，批量查活并并发限时探活（HTTP 优先、HTTPS 兜底）。"""
+    """扫描 daemon/hub_*.json 与 ls_*.json，批量查活并并发限时探活（HTTP 优先、HTTPS 兜底）。
+
+    Antigravity v2.39 起以 hub 子客户端运行，注册文件为 hub_*.json；旧版为 ls_*.json。
+    两者一并扫描、按 pid 取最新 mtime 去重后探活，避免新版被判 degraded。
+    """
     dirs = daemon_dirs if daemon_dirs is not None else DEFAULT_DAEMON_DIRS
     candidates: Dict[int, Tuple[float, LSInstance]] = {}
     for app_dir, rel_dir in dirs:
@@ -286,16 +288,24 @@ def discover_ls(
         full_dir = os.path.expanduser(rel_dir)
         if not os.path.isdir(full_dir):
             continue
-        for path in glob.glob(os.path.join(full_dir, "ls_*.json")):
+        for path in sorted(
+            glob.glob(os.path.join(full_dir, "hub_*.json"))
+            + glob.glob(os.path.join(full_dir, "ls_*.json"))
+        ):
             try:
                 mtime = os.path.getmtime(path)
                 with open(path, "r", encoding="utf-8") as fh:
                     data = json.load(fh)
             except Exception:
                 continue
-            pid = int(data.get("pid") or 0)
-            http_port = int(data.get("httpPort") or 0)
-            https_port = int(data.get("httpsPort") or 0)
+            if not isinstance(data, dict):
+                continue
+            try:
+                pid = int(data.get("pid") or 0)
+                http_port = int(data.get("httpPort") or 0)
+                https_port = int(data.get("httpsPort") or 0)
+            except (TypeError, ValueError):
+                continue
             csrf = str(data.get("csrfToken") or "").strip()
             ls_ver = str(data.get("lsVersion") or "").strip()
             if not pid or not csrf or (not http_port and not https_port):
@@ -338,7 +348,7 @@ def discover_ls(
                 )
                 inst.scheme = scheme
                 return inst
-            except PortaHttpError as exc:
+            except AntigravityHttpError as exc:
                 if exc.status == 0:
                     continue
                 try:
@@ -354,7 +364,7 @@ def discover_ls(
                     )
                     inst.scheme = scheme
                     return inst
-                except PortaHttpError:
+                except AntigravityHttpError:
                     continue
         return None
 
@@ -371,7 +381,7 @@ def discover_ls(
 
 
 class AntigravityDirectClient:
-    """与 PortaHttpClient 完全同构的纯标准库直连客户端。"""
+    """供 AntigravityAdapter 使用的纯标准库直连客户端。"""
 
     def __init__(
         self,
@@ -411,14 +421,14 @@ class AntigravityDirectClient:
         eff_timeout = self.timeout if timeout is None else float(timeout)
         targets = [inst] if inst is not None else self._get_instances()
         if not targets:
-            raise PortaHttpError("未发现存活的 Antigravity Language Server（daemon/ls_*.json）", status=0)
+            raise AntigravityHttpError("未发现存活的 Antigravity Language Server（daemon/hub_*.json 或 ls_*.json）", status=0)
         target = targets[0]
         schemes = (
             [("http", target.http_port), ("https", target.https_port)]
             if target.scheme == "http"
             else [("https", target.https_port), ("http", target.http_port)]
         )
-        last_err: Optional[PortaHttpError] = None
+        last_err: Optional[AntigravityHttpError] = None
         for scheme, port in schemes:
             if not port:
                 continue
@@ -435,7 +445,7 @@ class AntigravityDirectClient:
                 )
                 target.scheme = scheme
                 return res
-            except PortaHttpError as exc:
+            except AntigravityHttpError as exc:
                 last_err = exc
                 if exc.status in (401, 403):
                     self._discovered_at = 0.0
@@ -455,7 +465,7 @@ class AntigravityDirectClient:
         """双轨合并：GetAllCascadeTrajectories 完整摘要 ＋ 官方 ConversationService 权威状态。"""
         instances = self._get_instances()
         if not instances:
-            raise PortaHttpError("未发现存活的 Antigravity Language Server", status=0)
+            raise AntigravityHttpError("未发现存活的 Antigravity Language Server", status=0)
 
         merged: Dict[str, Dict[str, Any]] = {}
         official_map: Dict[str, Dict[str, Any]] = {}
@@ -481,7 +491,7 @@ class AntigravityDirectClient:
                 for conv in off.get("conversations") or []:
                     if isinstance(conv, dict) and conv.get("id"):
                         official_map[str(conv["id"])] = conv
-            except PortaHttpError:
+            except AntigravityHttpError:
                 pass
 
         for cid, conv in official_map.items():
@@ -525,18 +535,18 @@ class AntigravityDirectClient:
             return None
         instances = self._get_instances()
         if not instances:
-            raise PortaHttpError("未发现存活的 Antigravity Language Server", status=0)
+            raise AntigravityHttpError("未发现存活的 Antigravity Language Server", status=0)
         inst = instances[0]
 
         legacy_detail: Optional[Dict[str, Any]] = None
         official_conv: Optional[Dict[str, Any]] = None
-        last_conn_err: Optional[PortaHttpError] = None
+        last_conn_err: Optional[AntigravityHttpError] = None
 
         try:
             _, legacy_detail = self._call(
                 LEGACY_SVC, "GetCascadeTrajectory", {"cascadeId": cid}, inst=inst
             )
-        except PortaHttpError as exc:
+        except AntigravityHttpError as exc:
             if exc.status == 0:
                 last_conn_err = exc
 
@@ -548,7 +558,7 @@ class AntigravityDirectClient:
                 inst=inst,
                 timeout=min(self.timeout, 10.0),
             )
-        except PortaHttpError as exc:
+        except AntigravityHttpError as exc:
             if exc.status == 0 and last_conn_err is None:
                 last_conn_err = exc
 
@@ -569,7 +579,7 @@ class AntigravityDirectClient:
         """新建 Antigravity 会话：匹配到 projectId 时优先走官方 CreateConversation 保留项目归属，否则回退 StartCascade。"""
         instances = self._get_instances()
         if not instances:
-            raise PortaHttpError("未发现存活的 Antigravity Language Server", status=0)
+            raise AntigravityHttpError("未发现存活的 Antigravity Language Server", status=0)
         inst = instances[0]
         ws = (workspace_uri or "").strip()
         eff_pid = (project_id or "").strip() or resolve_project_id_for_workspace(ws, projects_dir=projects_dir)
@@ -583,14 +593,14 @@ class AntigravityDirectClient:
                 conv = data.get("conversation") if isinstance(data.get("conversation"), dict) else {}
                 conv_id = str(conv.get("id") or data.get("id") or "").strip()
                 if not conv_id:
-                    raise PortaHttpError("CreateConversation 未返回会话 ID", status=500)
+                    raise AntigravityHttpError("CreateConversation 未返回会话 ID", status=500)
                 return {
                     "cascadeId": conv_id,
                     "conversation": conv,
                     "projectId": eff_pid,
                     "transport": "direct_official",
                 }
-            except PortaHttpError as exc:
+            except AntigravityHttpError as exc:
                 if exc.status == 0 or exc.status in (401, 403):
                     raise
                 # 旧版 LS 不支持官方 CreateConversation 时降级 StartCascade
@@ -611,7 +621,7 @@ class AntigravityDirectClient:
         _, data = self._call(LEGACY_SVC, "StartCascade", payload, inst=inst)
         conv_id = str(data.get("cascadeId") or "").strip()
         if not conv_id:
-            raise PortaHttpError("StartCascade 未返回 cascadeId", status=500)
+            raise AntigravityHttpError("StartCascade 未返回 cascadeId", status=500)
         return {
             "cascadeId": conv_id,
             "projectId": eff_pid,
@@ -683,21 +693,38 @@ class AntigravityDirectClient:
         return self._call(LEGACY_SVC, "SendUserCascadeMessage", payload, inst=inst)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Antigravity LS 直连只读自检")
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Antigravity LS 直连只读自检", allow_abbrev=False)
     parser.add_argument("--target-app", default="", help="过滤指定 appDataDir（默认全部）")
-    args = parser.parse_args()
+    parser.add_argument("--health", action="store_true", help="输出本机 Antigravity 健康摘要（JSON）")
+    parser.add_argument("--list", action="store_true", help="列出活跃对话摘要（ID、状态与标题）")
+    parser.add_argument("--limit", type=int, default=20, help="配合 --list 时的最大展示条数（默认 20）")
+    args = parser.parse_args(argv)
     t0 = time.perf_counter()
     instances = discover_ls(target_app=args.target_app)
     ms = (time.perf_counter() - t0) * 1000
+    client = AntigravityDirectClient(target_app=args.target_app)
+    if args.health:
+        payload = client.get_health()
+        payload["discoverMs"] = round(ms, 1)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if payload.get("status") == "ok" else 2
     print(f"discover_ls: {len(instances)} alive in {ms:.1f} ms")
     for inst in instances:
         print(f"  pid={inst.pid} scheme={inst.scheme} http={inst.http_port} https={inst.https_port} app={inst.app_data_dir}")
     if not instances:
         return 2
-    client = AntigravityDirectClient(target_app=args.target_app)
     convs = client.get_conversations().get("trajectorySummaries") or {}
     print(f"conversations: {len(convs)}")
+    if args.list:
+        shown = 0
+        for cid, summary in convs.items():
+            if shown >= max(1, args.limit):
+                break
+            title = str(summary.get("summary") or summary.get("title") or "").replace("\n", " ").strip()[:60]
+            status = str(summary.get("status") or "")
+            print(f"  {cid}  [{status}]  {title}")
+            shown += 1
     return 0
 
 

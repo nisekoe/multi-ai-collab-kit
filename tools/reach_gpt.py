@@ -725,10 +725,12 @@ def main(argv=None, *, selected=False, confirmed=False, from_addr="", task_id=""
         print("该窗口正在运行，暂缓同步续跑。")
         return done(7, "turn_in_progress")
 
-    if idle < BUSY_WINDOW and not args.force:
-        print("目标窗口刚有活动，请等它空闲后再试。")
+    if idle < BUSY_WINDOW and not args.force and args.mode == "sync":
+        print("目标窗口刚有活动，暂缓同步续跑（--mode queue 不受此限）。")
         print("REASON=busy_window")
         return done(7, "busy_window")
+    if idle < BUSY_WINDOW and not args.force:
+        print("提示：目标窗口刚有活动；--mode queue 仍按插入式追加，不阻断。")
 
     try:
         if selected:

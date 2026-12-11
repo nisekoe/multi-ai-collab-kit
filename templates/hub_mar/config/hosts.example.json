@@ -1,0 +1,39 @@
+{
+  "vars": {
+    "OWNER": "项目负责人",
+    "ARCHIVE_ROOT": "examples/archive",
+    "RULES_DIR": "examples/archive/rules",
+    "TOOLS_DIR": "examples/archive/tools",
+    "FRAMEWORKS_DIR": "examples/archive/frameworks",
+    "ONEPAGERS_DIR": "examples/archive/onepagers",
+    "ADR_DIR": "examples/archive/adr",
+    "EVENTS_DIR": "examples/archive/events"
+  },
+  "state_dir": "local/state",
+  "catalog_dir": "local/catalog",
+  "tool_dirs": [
+    "examples/archive/tools"
+  ],
+  "agents": {
+    "planner": {
+      "card": "examples/cards/planner.md",
+      "include_card": false,
+      "targets": [
+        "local/demo/targets/AGENTS.md"
+      ],
+      "card_target": "local/demo/targets/planner.md",
+      "inbox": "local/demo/inboxes/planner.md"
+    },
+    "reviewer": {
+      "card": "examples/cards/reviewer.md",
+      "include_card": false,
+      "targets": [
+        "local/demo/targets/AGENTS.md"
+      ],
+      "card_target": "local/demo/targets/reviewer.md",
+      "inbox": "local/demo/inboxes/reviewer.md"
+    }
+  },
+  "patchable": [],
+  "live_targets": []
+}
