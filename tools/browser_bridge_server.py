@@ -40,6 +40,8 @@ DEFAULT_PORT = 8796
 DEFAULT_NEW_CHAT_URL = "https://gemini.google.com/app"
 DEFAULT_LEASE_TIMEOUT_SEC = 90
 CONV_URL_RE = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/([a-zA-Z0-9_-]+)")
+GENERIC_TITLES = frozenset({"gemini", "google gemini", "new chat", "新对话", "对话"})
+NOISE_TITLE_RE = re.compile(r"^(?:google\s*(?:账号|账户|帐号|account)|搜索对话内容)", re.I)
 PLACEHOLDER_TOKENS = frozenset({
     "replace-with-random-secret",
     "replace-with-your-token",
@@ -74,6 +76,15 @@ def extract_conv_id(url: str) -> str:
 def canonical_conv_url(url: str) -> str:
     cid = extract_conv_id(url)
     return f"https://gemini.google.com/app/{cid}" if cid else ""
+
+
+def clean_catalog_title(title: str) -> str:
+    t = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not t:
+        return ""
+    if t.lower() in GENERIC_TITLES or NOISE_TITLE_RE.search(t):
+        return ""
+    return t[:160]
 
 
 def load_bridge_config(config_path: Path | None = None) -> dict:
@@ -143,6 +154,7 @@ class BridgeStore:
         self.done_dir = self.queue_dir / "done"
         self.failed_dir = self.queue_dir / "failed"
         self.sessions_file = self.state_dir / "sessions.json"
+        self.catalog_file = self.state_dir / "catalog.json"
         raw_tdir = str(
             self.config.get("transcripts_dir")
             or os.environ.get("BROWSER_BRIDGE_TRANSCRIPTS_DIR")
@@ -178,17 +190,238 @@ class BridgeStore:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
         tmp.replace(self.sessions_file)
 
-    def record_session(self, task_id: str, current_url: str, sender: str = "") -> str:
+    def load_catalog(self) -> dict:
+        if not self.catalog_file.exists():
+            return {"updated_at": "", "items": {}}
+        try:
+            data = json.loads(self.catalog_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("items"), dict):
+                return {"updated_at": str(data.get("updated_at") or ""), "items": data["items"]}
+        except Exception:
+            pass
+        return {"updated_at": "", "items": {}}
+
+    def save_catalog(self, data: dict) -> None:
+        data["updated_at"] = now_iso()
+        tmp = self.catalog_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        tmp.replace(self.catalog_file)
+
+    def upsert_catalog_entries(self, entries: list[dict], default_source: str = "") -> dict:
+        cat = self.load_catalog()
+        items = cat["items"]
+        now = now_iso()
+        added = 0
+        updated = 0
+        changed = False
+
+        for raw in entries or []:
+            if not isinstance(raw, dict):
+                continue
+            url = str(raw.get("conversation_url") or raw.get("url") or "").strip()
+            cid = str(raw.get("conv_id") or "").strip() or extract_conv_id(url)
+            if not cid or not re.fullmatch(r"[a-zA-Z0-9_-]{6,64}", cid):
+                continue
+            canon = f"https://gemini.google.com/app/{cid}"
+            title = clean_catalog_title(raw.get("title") or "")
+            src = str(raw.get("source") or default_source or "").strip()
+
+            existing = items.get(cid)
+            if not isinstance(existing, dict):
+                rec = {
+                    "conv_id": cid,
+                    "conversation_url": canon,
+                    "title": title,
+                    "title_history": [],
+                    "sources": [src] if src else [],
+                    "task_ids": [],
+                    "first_seen_at": now,
+                    "last_seen_at": str(raw.get("updated_at") or raw.get("last_seen_at") or now),
+                    "archived": bool(raw.get("archived", False)),
+                    "turn_count": int(raw.get("turn_count") or 0),
+                    "md_file": str(raw.get("md_file") or ""),
+                    "last_archived_at": str(raw.get("last_archived_at") or ""),
+                }
+                tid = str(raw.get("task_id") or "").strip()
+                if tid:
+                    rec["task_ids"].append(tid)
+                items[cid] = rec
+                added += 1
+                changed = True
+                continue
+
+            rec_changed = False
+            existing["conversation_url"] = canon
+            if title:
+                old_title = str(existing.get("title") or "").strip()
+                if not old_title:
+                    existing["title"] = title
+                    rec_changed = True
+                elif old_title != title:
+                    hist = [x for x in (existing.get("title_history") or []) if x and x != title and not NOISE_TITLE_RE.search(x)]
+                    if old_title not in hist and not NOISE_TITLE_RE.search(old_title):
+                        hist.append(old_title)
+                    existing["title_history"] = hist[-10:]
+                    existing["title"] = title
+                    rec_changed = True
+            if src:
+                srcs = list(existing.get("sources") or [])
+                if src not in srcs:
+                    srcs.append(src)
+                    existing["sources"] = srcs
+                    rec_changed = True
+            tid = str(raw.get("task_id") or "").strip()
+            if tid:
+                tids = list(existing.get("task_ids") or [])
+                if tid not in tids:
+                    tids.append(tid)
+                    existing["task_ids"] = tids[-20:]
+                    rec_changed = True
+            if raw.get("archived"):
+                if not existing.get("archived"):
+                    existing["archived"] = True
+                    rec_changed = True
+                if raw.get("turn_count") is not None:
+                    tc = int(raw.get("turn_count") or 0)
+                    if tc != int(existing.get("turn_count") or 0):
+                        existing["turn_count"] = tc
+                        rec_changed = True
+                md_file = str(raw.get("md_file") or "").strip()
+                if md_file and md_file != existing.get("md_file"):
+                    existing["md_file"] = md_file
+                    rec_changed = True
+                la = str(raw.get("last_archived_at") or raw.get("updated_at") or "").strip()
+                if la and la != existing.get("last_archived_at"):
+                    existing["last_archived_at"] = la
+                    rec_changed = True
+            seen_at = str(raw.get("updated_at") or raw.get("last_seen_at") or now)
+            if seen_at > str(existing.get("last_seen_at") or ""):
+                existing["last_seen_at"] = seen_at
+                rec_changed = True
+            if rec_changed:
+                updated += 1
+                changed = True
+
+        if changed:
+            self.save_catalog(cat)
+        return {"added": added, "updated": updated, "total": len(items)}
+
+    def sync_catalog_from_local_stores(self) -> dict:
+        seed: list[dict] = []
+        try:
+            t_info = BTS.list_transcripts(self.transcripts_dir, limit=500)
+            for item in t_info.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                seed.append({
+                    "conv_id": item.get("conv_id") or "",
+                    "conversation_url": item.get("url") or "",
+                    "title": item.get("title") or "",
+                    "source": "transcript",
+                    "archived": True,
+                    "turn_count": int(item.get("turn_count") or 0),
+                    "md_file": item.get("md_file") or "",
+                    "last_archived_at": item.get("updated_at") or "",
+                    "updated_at": item.get("updated_at") or "",
+                })
+        except Exception:
+            pass
+        try:
+            sessions = self.load_sessions()
+            for tid, entry in (sessions.get("tasks") or {}).items():
+                if not isinstance(entry, dict):
+                    continue
+                seed.append({
+                    "conv_id": entry.get("conv_id") or "",
+                    "conversation_url": entry.get("conversation_url") or "",
+                    "title": entry.get("title") or "",
+                    "task_id": tid,
+                    "source": "session",
+                    "updated_at": entry.get("updated_at") or "",
+                })
+            for entry in sessions.get("recent") or []:
+                if not isinstance(entry, dict):
+                    continue
+                seed.append({
+                    "conv_id": entry.get("conv_id") or "",
+                    "conversation_url": entry.get("conversation_url") or "",
+                    "title": entry.get("title") or "",
+                    "task_id": entry.get("task_id") or "",
+                    "source": "session",
+                    "updated_at": entry.get("updated_at") or "",
+                })
+        except Exception:
+            pass
+        if seed:
+            self.upsert_catalog_entries(seed)
+        return self.load_catalog()
+
+    def query_catalog(self, query: str = "", archived_filter: str = "all", limit: int = 100) -> dict:
+        cat = self.sync_catalog_from_local_stores()
+        q_norm = re.sub(r"\s+", " ", str(query or "")).strip().lower()
+        af = str(archived_filter or "all").strip().lower()
+        rows = list((cat.get("items") or {}).values())
+        rows.sort(key=lambda r: (str(r.get("last_seen_at") or ""), str(r.get("first_seen_at") or "")), reverse=True)
+
+        filtered = []
+        for r in rows:
+            is_arch = bool(r.get("archived"))
+            if af in ("yes", "true", "1", "archived") and not is_arch:
+                continue
+            if af in ("no", "false", "0", "missing", "unarchived") and is_arch:
+                continue
+            if q_norm:
+                hay_parts = [
+                    str(r.get("title") or ""),
+                    " ".join(str(x) for x in (r.get("title_history") or [])),
+                    str(r.get("conv_id") or ""),
+                    " ".join(str(x) for x in (r.get("task_ids") or [])),
+                ]
+                hay = re.sub(r"\s+", " ", " ".join(hay_parts)).lower()
+                if q_norm not in hay:
+                    continue
+            filtered.append(r)
+
+        total = len(rows)
+        archived_count = sum(1 for r in rows if r.get("archived"))
+        lim = max(1, min(500, int(limit or 100)))
+        return {
+            "ok": True,
+            "updated_at": cat.get("updated_at") or "",
+            "total": total,
+            "archived_count": archived_count,
+            "unarchived_count": total - archived_count,
+            "matched": len(filtered),
+            "items": filtered[:lim],
+        }
+
+    def record_session(
+        self,
+        task_id: str,
+        current_url: str,
+        sender: str = "",
+        *,
+        title: str = "",
+        msg_id: str = "",
+        from_addr: str = "",
+        to_addr: str = "",
+    ) -> str:
         canon = canonical_conv_url(current_url)
         if not canon:
             return ""
         cid = extract_conv_id(canon)
         sessions = self.load_sessions()
+        prev = sessions.get("tasks", {}).get(task_id) if task_id else None
+        clean_t = clean_catalog_title(title) or (str(prev.get("title") or "") if isinstance(prev, dict) else "")
         entry = {
             "conv_id": cid,
             "conversation_url": canon,
             "task_id": task_id,
             "sender": sender,
+            "title": clean_t,
+            "msg_id": msg_id,
+            "from_addr": from_addr,
+            "to_addr": to_addr,
             "updated_at": now_iso(),
         }
         if task_id:
@@ -197,6 +430,14 @@ class BridgeStore:
         recent.insert(0, entry)
         sessions["recent"] = recent[:50]
         self.save_sessions(sessions)
+        self.upsert_catalog_entries([{
+            "conv_id": cid,
+            "conversation_url": canon,
+            "title": clean_t,
+            "task_id": task_id,
+            "source": "session",
+            "updated_at": entry["updated_at"],
+        }])
         return canon
 
     def find_message(self, msg_id: str) -> dict | None:
@@ -249,6 +490,7 @@ class BridgeStore:
         sessions = self.load_sessions()
         last_ts = float(self.extension_state.get("last_poll_ts") or 0.0)
         t_info = BTS.list_transcripts(self.transcripts_dir, limit=1)
+        cat_info = self.load_catalog()
         return {
             "ok": True,
             "service": "web_ai_browser_bridge",
@@ -258,6 +500,7 @@ class BridgeStore:
             "done": len(list(self.done_dir.glob("*.json"))),
             "failed": len(list(self.failed_dir.glob("*.json"))),
             "bound_tasks": len(sessions.get("tasks", {})),
+            "catalog_count": len(cat_info.get("items") or {}),
             "extension_version": self.extension_state.get("version") or "",
             "extension_last_poll_at": self.extension_state.get("last_poll_at") or "",
             "extension_online": bool(last_ts and (time.time() - last_ts < 15.0)),
@@ -276,6 +519,16 @@ class BridgeStore:
         if res.get("changed"):
             self.extension_state["last_transcript_at"] = now_iso()
             self.extension_state["last_transcript_conv_id"] = str(res.get("conv_id") or "")
+        self.upsert_catalog_entries([{
+            "conv_id": res.get("conv_id") or payload.get("conv_id") or "",
+            "conversation_url": res.get("url") or payload.get("url") or "",
+            "title": res.get("title") or payload.get("title") or "",
+            "source": "transcript",
+            "archived": True,
+            "turn_count": int(res.get("turn_count") or 0),
+            "md_file": res.get("md_file") or "",
+            "last_archived_at": now_iso(),
+        }])
         return 200, res
 
     def list_transcripts(self, limit: int = 30) -> dict:
@@ -286,7 +539,7 @@ class BridgeStore:
 
     def enqueue(self, payload: dict) -> tuple[int, dict]:
         action = str(payload.get("action") or "send").strip().lower()
-        if action not in ("send", "inspect", "reload"):
+        if action not in ("send", "inspect", "reload", "read", "tabs", "archive"):
             return 400, {"ok": False, "error": f"unsupported_action: {action}"}
 
         text = str(payload.get("text") or "").strip()
@@ -294,18 +547,42 @@ class BridgeStore:
             return 400, {"ok": False, "error": "text is required"}
 
         new_chat = bool(payload.get("new_chat", False))
-        # 普通 send 严禁借助 allow_active_tab 绕过目标核验；仅 inspect/reload 允许针对当前活跃标签页
-        allow_active = bool(payload.get("allow_active_tab", True)) if action in ("inspect", "reload") else False
+        allow_new = bool(payload.get("allow_new", False)) or bool(str(payload.get("confirmed_by") or "").strip())
+        # 普通 send / archive 严禁借助 allow_active_tab 绕过目标核验；仅 inspect/reload/read/tabs 允许操作当前活跃标签页
+        allow_active = bool(payload.get("allow_active_tab", True)) if action in ("inspect", "reload", "read", "tabs") else False
         task_id = str(payload.get("task_id") or "").strip()
         conv_url = str(payload.get("conversation_url") or "").strip()
         resolved_by = "explicit_url" if conv_url else ""
 
+        sessions_snapshot = self.load_sessions()
+        bound = sessions_snapshot.get("tasks", {}).get(task_id) if task_id else None
+
         new_chat_url = str(payload.get("new_chat_url") or self.config.get("new_chat_url") or DEFAULT_NEW_CHAT_URL).strip()
         if new_chat:
+            if action not in ("send", "inspect"):
+                return 400, {"ok": False, "error": "new_chat_not_allowed_for_action"}
+            if conv_url:
+                return 400, {
+                    "ok": False,
+                    "error": "conflicting_target",
+                    "detail": "new_chat=true 与 conversation_url 互斥；续聊请去掉 --new，新建请去掉 --url",
+                }
+            if action == "send" and bound and bound.get("conversation_url"):
+                return 400, {
+                    "ok": False,
+                    "error": "task_already_bound",
+                    "conversation_url": str(bound["conversation_url"]),
+                    "detail": f"task_id={task_id} 已绑定既有对话 {bound['conversation_url']}，拒绝误建新对话；续聊请去掉 --new",
+                }
+            if action == "send" and not allow_new:
+                return 400, {
+                    "ok": False,
+                    "error": "new_chat_confirmation_required",
+                    "detail": "新建对话必须显式传 allow_new=true（CLI 加 --allow-new 或 --confirmed-by）；回信或续聊请用 --url / --task-id / --title",
+                }
             conv_url = new_chat_url
             resolved_by = "new_chat"
         elif not conv_url and task_id:
-            bound = self.load_sessions().get("tasks", {}).get(task_id)
             if bound and bound.get("conversation_url"):
                 conv_url = str(bound["conversation_url"])
                 resolved_by = "task_id_binding"
@@ -314,7 +591,7 @@ class BridgeStore:
             return 400, {
                 "ok": False,
                 "error": "target_required",
-                "detail": "未指定 conversation_url、未命中 task_id 绑定且未声明 new_chat=true，拒绝盲投当前页",
+                "detail": "未指定 conversation_url、未命中 task_id 绑定且未声明 new_chat=true，拒绝盲投当前页（请先用 --tabs 或 --catalog 查找目标对话）",
             }
 
         def_mode = str(self.config.get("default_new_chat_mode") or "").strip()
@@ -322,7 +599,7 @@ class BridgeStore:
         def_mquery = str(self.config.get("default_mention_query") or "").strip()
         def_mmatch = str(self.config.get("default_mention_match") or "").strip()
 
-        if action in ("inspect", "reload"):
+        if action in ("inspect", "reload", "read", "tabs", "archive"):
             require_mode = str(payload.get("require_mode") or "").strip() if action == "inspect" else ""
             require_model = str(payload.get("require_model") or "").strip() if action == "inspect" else ""
             require_mcp = False
@@ -345,6 +622,8 @@ class BridgeStore:
             "action": action,
             "conversation_url": conv_url,
             "new_chat": new_chat,
+            "allow_new": allow_new,
+            "confirmed_by": str(payload.get("confirmed_by") or "").strip(),
             "require_mode": require_mode,
             "require_model": require_model,
             "require_mcp": require_mcp,
@@ -352,10 +631,17 @@ class BridgeStore:
             "mention_match": mention_match,
             "probe_at": bool(payload.get("probe_at", False)),
             "probe_model_menu": bool(payload.get("probe_model_menu", False)),
+            "turns": max(1, min(8, int(payload.get("turns") or 4))),
+            "expand_sidebar": bool(payload.get("expand_sidebar", False)),
+            "scroll_rounds": max(0, min(20, int(payload.get("scroll_rounds") or 0))),
             "resolved_by": resolved_by or ("active_tab" if allow_active else ""),
             "text": text,
             "sender": str(payload.get("sender") or "local").strip(),
             "task_id": task_id,
+            "title": clean_catalog_title(payload.get("title") or ""),
+            "client_msg_id": str(payload.get("client_msg_id") or "").strip(),
+            "from_addr": str(payload.get("from_addr") or "").strip(),
+            "to_addr": str(payload.get("to_addr") or "").strip(),
             "created_at": now_iso(),
             "status": "pending",
             "attempts": 0,
@@ -416,10 +702,31 @@ class BridgeStore:
 
         canon_url = ""
         if ok:
-            if data.get("action", "send") == "send":
-                canon_url = self.record_session(data.get("task_id") or "", cur_url, data.get("sender") or "")
+            act = data.get("action", "send")
+            rd = data.get("result_data") if isinstance(data.get("result_data"), dict) else {}
+            if act == "send":
+                ack_title = str(rd.get("title") or data.get("title") or "")
+                canon_url = self.record_session(
+                    data.get("task_id") or "",
+                    cur_url,
+                    data.get("sender") or "",
+                    title=ack_title,
+                    msg_id=str(data.get("client_msg_id") or data.get("msg_id") or ""),
+                    from_addr=str(data.get("from_addr") or ""),
+                    to_addr=str(data.get("to_addr") or ""),
+                )
                 if canon_url:
                     data["canonical_url"] = canon_url
+            elif act == "tabs" and rd:
+                to_merge = []
+                for item in rd.get("tabs") or []:
+                    if isinstance(item, dict) and item.get("conv_id"):
+                        to_merge.append({**item, "source": "open_tab"})
+                for item in rd.get("sidebar_chats") or []:
+                    if isinstance(item, dict) and item.get("conv_id"):
+                        to_merge.append({**item, "source": "sidebar"})
+                if to_merge:
+                    self.upsert_catalog_entries(to_merge)
             data["status"] = "done"
             dest = self.done_dir / proc_path.name
         elif retry and int(data.get("attempts", 1)) < 3:
@@ -434,7 +741,7 @@ class BridgeStore:
         return 200, {"ok": True, "status": data["status"], "canonical_url": canon_url}
 
 
-STRICT_TOKEN_PATHS = frozenset({"/transcript", "/transcripts", "/live-state"})
+STRICT_TOKEN_PATHS = frozenset({"/transcript", "/transcripts", "/live-state", "/catalog"})
 
 
 def make_handler(store: BridgeStore, port: int):
@@ -507,6 +814,16 @@ def make_handler(store: BridgeStore, port: int):
                 if path == "/sessions":
                     self._send_json(200, {"ok": True, **store.load_sessions()})
                     return
+                if path == "/catalog":
+                    q = (qs.get("q") or [""])[0]
+                    arch = (qs.get("archived") or ["all"])[0]
+                    limit_raw = (qs.get("limit") or ["100"])[0]
+                    try:
+                        limit = int(limit_raw)
+                    except Exception:
+                        limit = 100
+                    self._send_json(200, store.query_catalog(query=q, archived_filter=arch, limit=limit))
+                    return
                 if path == "/transcripts":
                     limit_raw = (qs.get("limit") or ["30"])[0]
                     try:
@@ -548,6 +865,15 @@ def make_handler(store: BridgeStore, port: int):
                 return
             with store.lock:
                 store.reap_stale_processing()
+                if path == "/catalog":
+                    items = payload.get("items")
+                    if not isinstance(items, list):
+                        self._send_json(400, {"ok": False, "error": "items list is required"})
+                        return
+                    src = str(payload.get("source") or "ext_catalog").strip()
+                    stats = store.upsert_catalog_entries(items, default_source=src)
+                    self._send_json(200, {"ok": True, **stats})
+                    return
                 if path == "/transcript":
                     code, body = store.upsert_transcript(payload)
                     self._send_json(code, body)

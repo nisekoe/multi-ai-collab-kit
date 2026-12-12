@@ -14,11 +14,34 @@
    ```bash
    python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --health
    ```
-5. 发起新对话并自动绑定 `task_id`：
+5. **查找现有对话 / 查询永久链接库 / 按标题续聊（推荐，防误建新对话）**：
    ```bash
-   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --new --task-id DEMO-01 --text "你好，请回复 OK" --wait 25
+   # 只读列出当前已开 Gemini 标签页 + 侧边栏云端最近对话，并自动汇总进本地永久链接库 catalog.json
+   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --tabs
+
+   # 查询本地永久对话链接库（含已留档 / 未留档状态）
+   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --catalog
+
+   # 按标题模糊定位唯一对话（不带正文则只查不发；0 命中或 >=2 命中均非零退出，绝不猜、绝不新建）
+   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --title "架构讨论"
+   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --title "架构讨论" --text "补充一条问题" --wait 25
+   ```
+6. **显式确认新建对话并自动绑定 `task_id`**（必须同时带 `--new --allow-new`，防止回信场景误开新对话）：
+   ```bash
+   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --new --allow-new --task-id DEMO-01 --text "你好，请回复 OK" --wait 25
    ```
    若需在新建对话时自动切换模式、指定模型并挂载自定义 MCP 芯片，可在 `_state/browser-bridge.json`（参考 `templates/browser-bridge.example.json`）或 CLI 参数中配置 `--mode`、`--model`、`--mention-prefix`、`--mention-query`、`--mention-match`。
+7. **只读拉取对话尾部 & 后台非打扰按需/批量 1:1 留档**：
+   ```bash
+   # 只读抓取指定对话最后几轮（停在 /app 首页且未指定 URL 时明确报 no_target_conversation）
+   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --read --title "架构讨论" --turns 4
+
+   # 单条按需后台留档（如未打开则在后台非激活标签页打开、温和上滚补齐早轮、1:1 落盘 .md 后自动关闭，不抢焦点）
+   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --archive --title "架构讨论"
+
+   # 安全批量补档（先刷链接库，检测流式输出/授权卡自动避让，默认每次最多补 5 条、间隔 3.5 秒）
+   python tools/browser_bridge_cli.py --bridge-token <你的随机高熵口令> --archive-missing --limit 5
+   ```
 
 > **实测避坑提醒**：
 > - **窗口遮挡可通、最小化不可通**：窗口被其他软件遮挡（未最小化＋启用防遮挡参数）或放在 `Win+Tab` 虚拟桌面时，后台发消息与后台开新对话均可正常跑通；**最小化到任务栏**会导致 Chromium 停止页面渲染与提交。
@@ -26,7 +49,8 @@
 
 ## 核心防误发设计
 
-- **拒绝盲投**：既没传 `--url`、又没命中已绑定的 `--task-id`、也没声明 `--new` 时，服务端直接返回 HTTP 400 `target_required` 拒发。
+- **拒绝盲投与防误建新对话双层护栏**：既没传 `--url`/`--title`、又没命中已绑定的 `--task-id`、也没显式确认 `--new --allow-new` 时，CLI 与服务端双层拦截（返回 `target_required` 或 `new_chat_confirmation_required`）；`--new` 与 `--url`、`--title` 或已绑定过网址的 `--task-id` 互斥（直接报 `conflicting_target` / `task_already_bound`），杜绝回信时误开新对话。
+- **永久对话链接库与跨标签/侧边栏双源发现**：Gemini 的 `/app/<conv_id>` 与对话永久绑定；扩展自动静默抓取当前标签页与左侧边栏云端最近对话列表，经强制鉴权端点 `POST /catalog` 增量持久化至 `catalog.json`（保留改名历史 `title_history`、过滤账号头像等噪声标题，并与 1:1 留档状态实时联动）。哪怕对话最初是在其他浏览器/设备新建的，只要登录同一账号，本机 `--tabs` / `--title` 均可无网址精准找回。
 - **向上语义作用域**：所有按钮均从输入框 `.ql-editor` 向上回溯至 `input-area-v2` / `main` 查找，不依赖脆性像素坐标过滤。
 - **不达标即中止**：若要求了模式、模型或 MCP 芯片挂载，任一环节未在 DOM 中确认为激活态即刻清空并中止，绝不静默降级发送。
 - **1:1 实时对话留档与只读排障遥测**：扩展打开 Gemini 会话即自动监听并防抖同步到本机 `POST /transcript`（强制校验 `X-Bridge-Token`，不受旧版免令牌参数豁免），生成独占会话文件名的可读 `.md`、追加式 `raw/<conv_id>.jsonl` 与全局实时排障面板 `live_state.json`（含当前模型、生成状态、待处理授权卡只读状态、错误提示条与输入框草稿）；支持虚拟滚动防丢老轮与向上滚动反向补录，可用 `browser_bridge_cli.py --live-state` / `--list-transcripts` 一行查询。

@@ -221,6 +221,98 @@ async function pollOnce() {
       return;
     }
 
+    if (action === "tabs") {
+      const geminiTabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+      const tabsOut = [];
+      for (const t of geminiTabs) {
+        const cid = extractConvId(t.url);
+        let domTitle = "";
+        let isStreaming = false;
+        let approvalActive = false;
+        if (t.id) {
+          try {
+            const metaRes = await sendToTab(t.id, { type: "GET_PAGE_META" });
+            if (metaRes && metaRes.ok && metaRes.data) {
+              domTitle = String(metaRes.data.title || "").trim();
+              isStreaming = Boolean(metaRes.data.is_streaming);
+              approvalActive = Boolean(metaRes.data.approval_active);
+            }
+          } catch (_) {}
+        }
+        const rawTabTitle = String(t.title || "").trim();
+        const bestTitle = domTitle || (/^(?:Google\s+)?Gemini$/i.test(rawTabTitle) ? "" : rawTabTitle);
+        tabsOut.push({
+          tab_id: t.id,
+          window_id: t.windowId,
+          title: bestTitle,
+          tab_title: rawTabTitle,
+          url: t.url || "",
+          conversation_url: cid ? `https://gemini.google.com/app/${cid}` : (t.url || ""),
+          conv_id: cid,
+          active: Boolean(t.active),
+          is_streaming: isStreaming,
+          approval_active: approvalActive,
+        });
+      }
+      let sidebarChats = [];
+      const probeTab = geminiTabs.find((t) => t.active) || geminiTabs[0];
+      if (probeTab && probeTab.id) {
+        try {
+          const listRes = await sendToTab(probeTab.id, {
+            type: "LIST_WEB_AI_CHATS",
+            expandSidebar: Boolean(msg.expand_sidebar),
+            scrollRounds: Number(msg.scroll_rounds || 0),
+          });
+          if (listRes && listRes.ok && listRes.data && Array.isArray(listRes.data.sidebar_chats)) {
+            sidebarChats = listRes.data.sidebar_chats;
+          }
+        } catch (_) {}
+      }
+      const activeTab = tabsOut.find((t) => t.active) || tabsOut[0] || null;
+      await ackMessage(base, token, msg.msg_id, true, "tabs_ok", false, activeTab ? activeTab.url : "", {
+        tabs: tabsOut,
+        sidebar_chats: sidebarChats,
+        active_conv_id: activeTab ? activeTab.conv_id : "",
+      });
+      return;
+    }
+
+    if (action === "archive") {
+      const targetId = extractConvId(msg.conversation_url);
+      if (!targetId) {
+        await ackMessage(base, token, msg.msg_id, false, "no_target_conversation", false, "");
+        return;
+      }
+      const canonical = `https://gemini.google.com/app/${targetId}`;
+      const geminiTabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+      const existing = geminiTabs.find((t) => extractConvId(t.url) === targetId);
+      let tempTabId = null;
+      let targetTab = existing || null;
+      try {
+        if (!targetTab) {
+          const created = await chrome.tabs.create({ url: canonical, active: false });
+          tempTabId = created.id;
+          targetTab = await waitForTabComplete(created.id, 25000, true);
+        }
+        const res = await sendToTab(targetTab.id, {
+          type: "ARCHIVE_WEB_AI_CHAT",
+          scrollRounds: msg.scroll_rounds !== undefined && msg.scroll_rounds !== null ? Number(msg.scroll_rounds) : 6,
+        });
+        const ok = Boolean(res && res.ok);
+        const detail = (res && res.detail) || (ok ? "archive_ok" : "archive_failed");
+        await ackMessage(base, token, msg.msg_id, ok, detail, false, canonical, (res && res.data) || null);
+      } catch (err) {
+        await ackMessage(base, token, msg.msg_id, false, `archive_exception: ${String(err)}`, false, canonical);
+      } finally {
+        if (tempTabId !== null) {
+          try {
+            await chrome.tabs.remove(tempTabId);
+          } catch (_) {}
+        }
+      }
+      return;
+    }
+
     const isNewChat = Boolean(msg.new_chat);
     const tab = await findOrOpenTargetTab(msg.conversation_url, isNewChat);
     if (!tab) {
@@ -245,6 +337,22 @@ async function pollOnce() {
       return;
     }
 
+    if (action === "read") {
+      if (!extractConvId(tab.url)) {
+        await ackMessage(base, token, msg.msg_id, false, "no_target_conversation", false, tab.url || "", {
+          url: tab.url || "",
+          conv_id: "",
+          count: 0,
+        });
+        return;
+      }
+      const res = await sendToTab(tab.id, { type: "READ_WEB_AI_TRANSCRIPT", turns: Number(msg.turns || 4) });
+      const ok = Boolean(res && res.ok);
+      const detail = (res && res.detail) || (ok ? "read_ok" : "read_failed");
+      await ackMessage(base, token, msg.msg_id, ok, detail, false, tab.url || "", (res && res.data) || null);
+      return;
+    }
+
     const res = await sendToTab(tab.id, {
       type: "SEND_WEB_AI_TEXT",
       text: msg.text,
@@ -261,7 +369,18 @@ async function pollOnce() {
     const finalUrl = ok && (isNewChat || !extractConvId(tab.url))
       ? await waitForConvUrl(tab.id, tab.url || "")
       : (tab.url || "");
-    await ackMessage(base, token, msg.msg_id, ok, detail, retry, finalUrl, (res && res.debug) || null);
+    let finalTitle = "";
+    if (ok && tab.id) {
+      try {
+        const meta = await sendToTab(tab.id, { type: "GET_PAGE_META" });
+        if (meta && meta.ok && meta.data && meta.data.title) {
+          finalTitle = String(meta.data.title);
+        }
+      } catch (_) {}
+    }
+    const extraOut = { ...((res && res.debug) || {}) };
+    if (finalTitle) extraOut.title = finalTitle;
+    await ackMessage(base, token, msg.msg_id, ok, detail, retry, finalUrl, extraOut);
     await chrome.storage.local.set({
       lastStatus: `${ok ? "已发送" : "失败"}(${new Date().toLocaleTimeString()}): ${detail}`,
     });
@@ -293,7 +412,27 @@ async function pushTranscriptToLocal(payload) {
   return data;
 }
 
+async function pushCatalogToLocal(payload) {
+  const { base, token } = await getBridgeConfig();
+  const body = {
+    ...(payload || {}),
+    source: `${(payload && payload.source) || "ext_catalog"}@v${EXT_VERSION}`,
+  };
+  const resp = await fetch(`${base}/catalog`, {
+    method: "POST",
+    headers: buildAuthHeaders(token, { "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+  });
+  return await resp.json().catch(() => ({ ok: false, error: `http_${resp.status}` }));
+}
+
 chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
+  if (req && req.type === "PUSH_WEB_AI_CATALOG") {
+    pushCatalogToLocal(req.payload)
+      .then((res) => sendResponse(res))
+      .catch((e) => sendResponse({ ok: false, detail: String(e) }));
+    return true;
+  }
   if (req && req.type === "PUSH_WEB_AI_TRANSCRIPT") {
     (async () => {
       try {

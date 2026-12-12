@@ -37,6 +37,7 @@ FORBIDDEN_RUNTIME_NAMES = {
     "http_debug.jsonl",
     "session_id.txt",
     "sessions.json",
+    "catalog.json",
     "live_state.json",
     "auto_approve_audit.jsonl",
 }

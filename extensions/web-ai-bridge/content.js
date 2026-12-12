@@ -612,11 +612,17 @@
       clearEditor(input);
     }
 
+    const inspectConvId = extractConvIdFromHref(window.location.href);
+    const inspectTitle = inspectConvId ? extractConversationTitle(inspectConvId) : "";
     return {
       ok: true,
       detail: "inspect_ok",
       data: {
         url: window.location.href,
+        conv_id: inspectConvId,
+        title: inspectTitle,
+        has_conversation: Boolean(inspectConvId),
+        is_new_chat_page: !inspectConvId,
         isNewChatUrl: isNewChatUrl(),
         hasInput: Boolean(input),
         switchResult,
@@ -750,7 +756,8 @@
   const MIRROR_UI_NOISE_RE = /^(?:复制代码|Copy code|已复制|Copied|显示思路|Show thinking|隐藏思路|Hide thinking|你说|You said|Gemini 说|Gemini said)$/i;
 
   function extractConvIdFromHref(href) {
-    const m = String(href || window.location.href).match(MIRROR_CONV_URL_RE);
+    const raw = String(href || window.location.href);
+    const m = raw.match(MIRROR_CONV_URL_RE) || raw.match(/(?:^|\/)(?:u\/\d+\/)?app\/([a-zA-Z0-9_-]{6,64})(?:[/?#]|$)/);
     return m ? m[1] : "";
   }
 
@@ -1331,6 +1338,295 @@
     }, 1500);
   }
 
+  const catalogState = {
+    lastSig: "",
+    lastPushAt: 0,
+  };
+
+  function isGenericChatTitle(t) {
+    const raw = String(t || "").replace(/\s+/g, " ").trim();
+    const low = raw.toLowerCase();
+    return (
+      !low ||
+      low === "gemini" ||
+      low === "google gemini" ||
+      low === "new chat" ||
+      low === "新对话" ||
+      low === "对话" ||
+      /^google\s*(?:账号|账户|帐号|account)/i.test(raw) ||
+      /^搜索对话内容/.test(raw)
+    );
+  }
+
+  function extractConvIdFromJslog(el) {
+    if (!el) return "";
+    const jslog = el.getAttribute("jslog") || "";
+    const m = jslog.match(/["']c_([a-f0-9]{12,24})["']/i) || jslog.match(/\bc_([a-f0-9]{12,24})\b/i);
+    return m ? m[1] : "";
+  }
+
+  function scanSidebarChatLinks() {
+    const byId = new Map();
+    const putItem = (cid, rawTitle, source) => {
+      if (!cid) return;
+      const clean = isGenericChatTitle(rawTitle) ? "" : String(rawTitle || "").replace(/\s+/g, " ").trim().slice(0, 160);
+      const existing = byId.get(cid);
+      if (!existing) {
+        byId.set(cid, {
+          conv_id: cid,
+          conversation_url: `https://gemini.google.com/app/${cid}`,
+          title: clean,
+          source,
+        });
+      } else if (!existing.title && clean) {
+        existing.title = clean;
+      }
+    };
+
+    for (const a of document.querySelectorAll('a[data-test-id="conversation"], a[href*="/app/"]')) {
+      const href = a.href || a.getAttribute("href") || "";
+      const cid = extractConvIdFromHref(href);
+      if (!cid) continue;
+      let rawTitle = "";
+      const titleEl = a.querySelector('.conversation-title, [data-test-id="conversation-title"], .gds-label-l, span');
+      if (titleEl) {
+        rawTitle = (titleEl.innerText || titleEl.textContent || "").replace(/\s+/g, " ").trim();
+      }
+      if (isGenericChatTitle(rawTitle)) {
+        rawTitle = (a.innerText || a.textContent || a.getAttribute("aria-label") || a.getAttribute("title") || "")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+      putItem(cid, rawTitle, "sidebar");
+    }
+
+    for (const node of document.querySelectorAll('[data-test-id="conversation"]')) {
+      if (node.tagName && node.tagName.toLowerCase() === "a") continue;
+      const cid = extractConvIdFromHref(node.getAttribute("href") || "") || extractConvIdFromJslog(node);
+      if (!cid) continue;
+      let rawTitle = "";
+      const titleEl = node.querySelector('.conversation-title, [data-test-id="conversation-title"], .gds-label-l');
+      if (titleEl) {
+        rawTitle = (titleEl.innerText || titleEl.textContent || "").replace(/\s+/g, " ").trim();
+      }
+      if (isGenericChatTitle(rawTitle)) {
+        rawTitle = (node.innerText || node.textContent || node.getAttribute("aria-label") || "")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+      putItem(cid, rawTitle, "sidebar");
+    }
+
+    const curCid = extractConvIdFromHref(window.location.href);
+    if (curCid) {
+      putItem(curCid, extractConversationTitle(curCid), "open_tab");
+    }
+    return Array.from(byId.values());
+  }
+
+  function findSidebarScrollContainer() {
+    const candidates = [
+      document.querySelector('bard-sidenav-content .conversations-container'),
+      document.querySelector('conversations-list'),
+      document.querySelector('bard-sidenav-content [role="list"]'),
+      document.querySelector('bard-sidenav-content'),
+      document.querySelector('nav'),
+    ];
+    for (const el of candidates) {
+      if (el && el.scrollHeight > el.clientHeight + 20) return el;
+    }
+    const firstLink = document.querySelector('a[href*="/app/"]');
+    let cur = firstLink ? firstLink.parentElement : null;
+    for (let i = 0; i < 8 && cur; i++) {
+      const st = window.getComputedStyle(cur);
+      if ((st.overflowY === "auto" || st.overflowY === "scroll") && cur.scrollHeight > cur.clientHeight + 20) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function findSidebarToggleButton() {
+    const selectors = [
+      'button[data-test-id="side-nav-menu-button"]',
+      'button[aria-label*="主菜单"]',
+      'button[aria-label*="菜单"]',
+      'button[aria-label*="Main menu" i]',
+      'button[aria-label*="menu" i]',
+    ];
+    for (const sel of selectors) {
+      const btn = document.querySelector(sel);
+      if (btn && isVisible(btn)) return btn;
+    }
+    return null;
+  }
+
+  async function collectSidebarChats(opts = {}) {
+    const expandSidebar = Boolean(opts && opts.expandSidebar);
+    const scrollRounds = Math.max(0, Math.min(20, Number((opts && opts.scrollRounds) || 0)));
+    let items = scanSidebarChatLinks();
+    let toggledOpen = false;
+    let toggleBtn = null;
+
+    if ((items.length <= 1 || expandSidebar) && (expandSidebar || items.length === 0)) {
+      toggleBtn = findSidebarToggleButton();
+      if (toggleBtn) {
+        const beforeCount = items.length;
+        toggleBtn.click();
+        await sleep(650);
+        const afterItems = scanSidebarChatLinks();
+        if (afterItems.length > beforeCount) {
+          items = afterItems;
+          toggledOpen = true;
+        }
+      }
+    }
+
+    if (scrollRounds > 0) {
+      const scroller = findSidebarScrollContainer();
+      if (scroller) {
+        let stagnant = 0;
+        let prevCount = items.length;
+        for (let r = 0; r < scrollRounds; r++) {
+          scroller.scrollTop = scroller.scrollHeight;
+          await sleep(550);
+          items = scanSidebarChatLinks();
+          if (items.length <= prevCount) {
+            stagnant++;
+            if (stagnant >= 2) break;
+          } else {
+            stagnant = 0;
+            prevCount = items.length;
+          }
+        }
+      }
+    }
+
+    if (toggledOpen && toggleBtn) {
+      try {
+        toggleBtn.click();
+      } catch (_) {}
+    }
+
+    return items;
+  }
+
+  function pushCatalogIfChanged(reason = "auto") {
+    const items = scanSidebarChatLinks();
+    if (!items.length) return;
+    const sig = items.map((x) => `${x.conv_id}:${x.title}`).join("|");
+    if (sig === catalogState.lastSig) return;
+    catalogState.lastSig = sig;
+    catalogState.lastPushAt = Date.now();
+    try {
+      chrome.runtime.sendMessage({
+        type: "PUSH_WEB_AI_CATALOG",
+        payload: { items, source: `sidebar:${reason}` },
+      });
+    } catch (_) {}
+  }
+
+  function findChatScrollContainer() {
+    const firstTurn = document.querySelector("user-query, model-response");
+    let cur = firstTurn ? firstTurn.parentElement : null;
+    for (let i = 0; i < 12 && cur && cur !== document.body; i++) {
+      const st = window.getComputedStyle(cur);
+      if ((st.overflowY === "auto" || st.overflowY === "scroll") && cur.scrollHeight > cur.clientHeight + 40) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return document.querySelector("infinite-scroller, chat-window-content, main") || document.scrollingElement;
+  }
+
+  function readTranscript(req) {
+    const convId = extractConvIdFromHref(window.location.href);
+    if (!convId) {
+      return {
+        ok: false,
+        detail: "no_target_conversation",
+        data: { url: window.location.href, conv_id: "", count: 0, turns: [] },
+      };
+    }
+    const want = Math.max(1, Math.min(8, Number((req && req.turns) || 4)));
+    const turns = [];
+    for (const el of document.querySelectorAll("user-query, model-response")) {
+      const isUser = el.tagName.toLowerCase() === "user-query";
+      const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+      if (txt) turns.push({ role: isUser ? "user" : "model", text: txt.slice(0, 1500) });
+    }
+    const body = document.body ? document.body.innerText || "" : "";
+    return {
+      ok: true,
+      detail: "read_ok",
+      data: {
+        url: window.location.href,
+        conv_id: convId,
+        title: extractConversationTitle(convId),
+        count: turns.length,
+        turns: turns.slice(-want),
+        bodyTail: body.replace(/\s+/g, " ").trim().slice(-2500),
+      },
+    };
+  }
+
+  async function archiveConversation(req) {
+    const convId = extractConvIdFromHref(window.location.href);
+    if (!convId) {
+      return { ok: false, detail: "no_target_conversation", data: { url: window.location.href, conv_id: "" } };
+    }
+    const waitStart = Date.now();
+    while (Date.now() - waitStart < 12000) {
+      if (document.querySelectorAll("user-query, model-response").length > 0) break;
+      await sleep(400);
+    }
+    const scrollRounds = Math.max(0, Math.min(15, Number((req && req.scrollRounds) ?? 6)));
+    if (scrollRounds > 0) {
+      const scroller = findChatScrollContainer();
+      if (scroller) {
+        let prevCount = document.querySelectorAll("user-query, model-response").length;
+        let stagnant = 0;
+        for (let i = 0; i < scrollRounds; i++) {
+          scroller.scrollTop = 0;
+          await sleep(650);
+          const curCount = document.querySelectorAll("user-query, model-response").length;
+          if (curCount <= prevCount) {
+            stagnant++;
+            if (stagnant >= 2) break;
+          } else {
+            stagnant = 0;
+            prevCount = curCount;
+          }
+        }
+      }
+    }
+    pushCatalogIfChanged("archive");
+    const res = await pushTranscriptNow(true, "archive_pull");
+    const title = extractConversationTitle(convId);
+    const streaming = Boolean(findStopButton());
+    if (res && res.ok) {
+      return {
+        ok: true,
+        detail: "archive_ok",
+        data: {
+          conv_id: convId,
+          url: `https://gemini.google.com/app/${convId}`,
+          title: res.title || title,
+          turn_count: res.turn_count ?? document.querySelectorAll("user-query, model-response").length,
+          md_file: res.md_file || "",
+          changed: Boolean(res.changed),
+          is_streaming: streaming,
+        },
+      };
+    }
+    return {
+      ok: false,
+      detail: (res && (res.detail || res.error)) || "archive_failed",
+      data: { conv_id: convId, url: window.location.href, title },
+    };
+  }
+
   function initTranscriptMirror() {
     try {
       chrome.storage.local.get(["mirrorEnabled"], (st) => {
@@ -1339,6 +1635,7 @@
         if (mirrorState.enabled) {
           setTimeout(() => pushTranscriptNow(false, "initial"), 2200);
         }
+        setTimeout(() => pushCatalogIfChanged("initial"), 3000);
       });
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== "local") return;
@@ -1383,6 +1680,9 @@
       if (extractConvIdFromHref(curHref) && Date.now() - mirrorState.lastPushAt > 8000) {
         pushTranscriptNow(false, "heartbeat");
       }
+      if (Date.now() - catalogState.lastPushAt > 25000) {
+        pushCatalogIfChanged("heartbeat");
+      }
     }, 2500);
 
     document.addEventListener("visibilitychange", () => {
@@ -1406,6 +1706,59 @@
     }
     if (req && req.type === "SEND_WEB_AI_TEXT") {
       insertAndSend(req)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, detail: String(err) }));
+      return true;
+    }
+    if (req && req.type === "GET_PAGE_META") {
+      try {
+        const cid = extractConvIdFromHref(window.location.href);
+        const title = cid ? extractConversationTitle(cid) : "";
+        const ps = capturePageState();
+        sendResponse({
+          ok: true,
+          data: {
+            conv_id: cid,
+            url: window.location.href,
+            title: isGenericChatTitle(title) ? "" : title,
+            is_streaming: Boolean(ps && ps.is_streaming),
+            approval_active: Boolean(ps && ps.approval_card && ps.approval_card.active),
+          },
+        });
+      } catch (err) {
+        sendResponse({ ok: false, detail: String(err) });
+      }
+      return true;
+    }
+    if (req && req.type === "LIST_WEB_AI_CHATS") {
+      collectSidebarChats(req)
+        .then((sidebarChats) => {
+          const cid = extractConvIdFromHref(window.location.href);
+          const title = cid ? extractConversationTitle(cid) : "";
+          sendResponse({
+            ok: true,
+            detail: "list_chats_ok",
+            data: {
+              conv_id: cid,
+              url: window.location.href,
+              title: isGenericChatTitle(title) ? "" : title,
+              sidebar_chats: sidebarChats,
+            },
+          });
+        })
+        .catch((err) => sendResponse({ ok: false, detail: String(err) }));
+      return true;
+    }
+    if (req && req.type === "READ_WEB_AI_TRANSCRIPT") {
+      try {
+        sendResponse(readTranscript(req));
+      } catch (err) {
+        sendResponse({ ok: false, detail: String(err) });
+      }
+      return true;
+    }
+    if (req && req.type === "ARCHIVE_WEB_AI_CHAT") {
+      archiveConversation(req)
         .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ ok: false, detail: String(err) }));
       return true;

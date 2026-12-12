@@ -136,6 +136,8 @@ def build_delegate_command(
     browser_url: str = "",
     browser_mode: str = "",
     browser_model: str = "",
+    browser_title: str = "",
+    allow_new: bool = False,
     dry_run: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """构造底层适配器的确定性命令与环境变量（不执行，且绝不自动提升 confirmed 确认等级）。"""
@@ -205,6 +207,8 @@ def build_delegate_command(
         cmd = [py, str(HERE / "browser_bridge_cli.py"), "--file", str(body_file)]
         if new_chat:
             cmd.append("--new")
+            if allow_new or confirmed:
+                cmd.append("--allow-new")
         if target_id and not browser_url:
             if target_id.startswith("http://") or target_id.startswith("https://"):
                 browser_url = target_id
@@ -212,6 +216,8 @@ def build_delegate_command(
                 task_id = target_id
         if browser_url:
             cmd += ["--url", browser_url]
+        if browser_title:
+            cmd += ["--title", browser_title]
         if task_id:
             cmd += ["--task-id", task_id]
         if from_agent:
@@ -252,8 +258,10 @@ def main(argv=None) -> int:
     ap.add_argument("--cwd", default="", help="新建对话的工作目录（主要供 codex --new 使用）")
     ap.add_argument("--mode", default="", help="投递模式（dsh: steer/queue；codex: queue/sync）")
     ap.add_argument("--new", action="store_true", help="新建对话并投递首条（codex / browser）")
+    ap.add_argument("--allow-new", action="store_true", help="配合 browser --new 显式确认允许新建对话")
     ap.add_argument("--ask", action="store_true", help="目标未指定时弹桌面选窗卡片")
     ap.add_argument("--url", default="", help="browser 平台精确对话 URL")
+    ap.add_argument("--title", default="", help="browser 平台按标题模糊匹配唯一对话")
     ap.add_argument("--browser-mode", default="", help="browser 新建对话要求的页面模式")
     ap.add_argument("--browser-model", default="", help="browser 新建对话要求的模型名")
     ap.add_argument("--wait", type=float, default=0.0, help="browser 平台等待回执秒数")
@@ -314,6 +322,8 @@ def main(argv=None) -> int:
             browser_url=args.url.strip(),
             browser_mode=args.browser_mode.strip(),
             browser_model=args.browser_model.strip(),
+            browser_title=args.title.strip(),
+            allow_new=bool(args.allow_new),
             dry_run=bool(args.dry_run),
         )
 

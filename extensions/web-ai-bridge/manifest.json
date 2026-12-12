@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Multi-AI Web Bridge (Local Queue)",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Polls the local multi-ai-collab-kit browser bridge queue (127.0.0.1) and delivers verified messages into Gemini web conversations.",
   "permissions": [
     "tabs",

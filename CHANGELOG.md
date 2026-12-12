@@ -1,5 +1,17 @@
 # 变更记录
 
+## 1.0.2（2026-12-12）
+
+- **浏览器桥接：防误建新对话双层护栏 ＋ 永久对话链接库 ＋ 后台非打扰按需/批量留档**：
+  - **防回信误建新对话双层硬护栏（CLI ＋ 服务端）**：`tools/browser_bridge_server.py` 与 `tools/browser_bridge_cli.py` 强制要求新建对话（`--new` / `new_chat=true`）必须同时显式确认 `--allow-new`（或 `--confirmed-by`），否则返回 HTTP 400 / 退出码 4（`new_chat_confirmation_required`）；`--new` 与 `--url`、`--title` 或已在 `sessions.json` 绑定既有网址的 `--task-id` 互斥（分别拦截为 `conflicting_target` 与 `task_already_bound`），彻底杜绝同僚回信找不到目标时顺手开新对话。`tools/collab_send.py` 同步支持 `--allow-new` 与 `--title` 透传。
+  - **已开标签页 ＋ 侧边栏云端最近对话双源发现与永久对话链接库（`catalog.json`）**：
+    - `extensions/web-ai-bridge/`（升级 `1.0.2`）新增 `action="tabs"` 与被动侧边栏抓取：同时解析打开的 Gemini 标签页真实 DOM 标题与左侧边栏相对路径 `a[data-test-id="conversation"]` / `a[href*="/app/"]` 云端最近对话列表，自动过滤通用名及账号头像等噪声标题，签名去重推送至本地 `POST /catalog`（纳入 `STRICT_TOKEN_PATHS`，无条件强制校验 `X-Bridge-Token`）。
+    - 服务端持久化维护 `catalog.json`（与 `sessions.json`、`transcripts` 实时联动，记录 `conv_id`、永久 `conversation_url`、当前标题与改名历史 `title_history`、来源标签、绑定 `task_ids` 以及 `archived / turn_count / md_file` 状态）；提供 `GET /catalog` 与 CLI `--tabs` / `--catalog` / `--title <关键词>`（融合实时标签＋侧边栏＋永久链接库，仅唯一命中放行，0 命中或 ≥2 命中一律退出码 3 并列出候选，绝不猜最近一个）。
+  - **只读 `--read` 首页拦截 ＋ 后台非打扰按需/批量 1:1 留档（`--archive` / `--archive-missing`）**：
+    - 新增只读 `--read`（在 `/app` 新对话首页未指定目标时明确返回 `no_target_conversation`，不再静默返回 `count=0`）；`--inspect` 同步补齐 `conv_id / title / has_conversation / is_new_chat_page` 字段且保持 `/app` 探测兼容。
+    - 新增 `--archive` 单条按需留档与 `--archive-missing` 限流批量补档：对未打开的对话在后台新建非激活标签页（`active: false`）温和上滚补齐早期轮次、强制写入 1:1 `.md` + `raw/*.jsonl` 并自动关闭临时标签页，全程不切焦点；批量模式检测流式输出或待处理授权卡时自动避让中止，默认限流 `--limit 5`、`--interval 3.5s`。
+  - **离线单元测试扩展**：`tests/test_browser_bridge.py` 新增 `test_new_chat_requires_confirmation_and_rejects_conflicts` 与 `test_catalog_strict_token_tabs_merge_and_cli_title_lookup`，覆盖双层护栏、严格令牌拦截、改名历史、噪声标题过滤及 `--title` 唯一/未命中/歧义分支。
+
 ## 1.0.1（2026-12-11）
 
 > 合并原 `1.0.0` 双仓合体候选与全部实机盲测、多轮安全审计加固，跳过未对外发布的 `1.0.0` 直接以 `1.0.1` 正式定版。

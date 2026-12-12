@@ -1,4 +1,4 @@
-# multi-ai-collab-kit v1.0.1
+# multi-ai-collab-kit v1.0.2
 
 > **一体化多 AI 协作总套件**：将 **Hub 核心治理框架（原 `multi-ai-rules` / MAR 分层规则同步）** 与 **多端异构 AI 活窗＋云端实时互联工具链** 完整合体——一个仓库搞定「极速搭 Hub → AI 助手自助迁移/建库 → 纳入新平台标准流 → 五端跨平台互联 → 云端网页 AI 实时直连」。
 
@@ -35,11 +35,11 @@ python tools/channel_params.py
 >
 > **两种分发成品覆盖面**：
 > - **Python wheel（`python -m pip install .`）**：包含核心 Python CLI（`mack-init-hub`、`mack-mar`、`mack-onboard`、`mack-send`、`mack-browser-bridge`、`mack-browser-send`）及内置 Hub/MAR 模板；
-> - **完整源码包（`kit-1.0.1.zip` / `git clone`）**：在 Python CLI 之外，完整包含 Node.js Super-MCP（`tools/local_mcp_bridge/`）、Chrome/Edge 扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）与 Windows 第二桌面脚本（`extras/second-desktop/`）。
+> - **完整源码包（`kit-1.0.2.zip` / `git clone`）**：在 Python CLI 之外，完整包含 Node.js Super-MCP（`tools/local_mcp_bridge/`）、Chrome/Edge 扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）与 Windows 第二桌面脚本（`extras/second-desktop/`）。
 
 ---
 
-## 一、v1.0.1 五大核心能力
+## 一、v1.0.2 五大核心能力
 
 ### 1. Hub 核心区一键部署 ＋ AI 引导搭建/迁移（整合原 `multi-ai-rules`）
 - 内置完整 **MAR 规则同步引擎**（`tools/mar.py` + `tools/mar_core.py` + `bin/mar.cmd`）：常驻核心规矩压在千字以内，其余拆成按需读取的场景包（投递/收工/查找）；改一处 `mar bump` 自动生成净差异，`mar sync --write` 一键同步全队；AI 互改规则/角色卡经 `mar patch`（锁死 `PROTECTED` 身份段、写前快照、`mar rollback` 一键撤回）；`mar scan` / `mar find` 统一索引历史库与工具库。
@@ -57,13 +57,14 @@ python tools/channel_params.py
   ```bash
   python tools/collab_send.py --list-platforms
   python tools/collab_send.py --to codex --new --cwd ./my-project --from-agent planner --file msg.md --dry-run
-  python tools/collab_send.py --to browser --new --task-id T01 --from-agent planner --file msg.md --wait 25
+  python tools/collab_send.py --to browser --new --allow-new --task-id T01 --from-agent planner --file msg.md --wait 25
+  python tools/collab_send.py --to browser --title "架构讨论" --from-agent planner --file msg.md --wait 25
   ```
 - 详尽的架构评判与全平台主备方案（含 Codex `queue` vs `sync`、`codex_direct` vs `codex_draft`、Windows 关 UAC 降权 Medium 令牌、`socket directory is not private`、interrupted turn 等全量特例）见 [跨平台互联架构与备选方案手册](docs/platform-interconnect-architecture.md) 与 [Codex 投递方式](docs/codex-delivery.md)。
 
 ### 4. 云端网页 AI 实时打通套件（Super-MCP ＋ 浏览器桥接 ＋ Windows 第二桌面）
 - **本地 Super-MCP（`tools/local_mcp_bridge/`）**：纯 Node.js（零 npm 依赖）Streamable HTTP + OAuth 2.1（PKCE `S256`）本地服务 ＋ Cloudflare Tunnel / 自托管 Cloudflare Worker WebSocket 反向代理；内置 14 项安全加固（库外密钥隔离、默认白名单目录、写前快照、软删除回收站、本地控制台公网隔离、可吊销独立客户端 Token），详见 [local_mcp_bridge/README.md](tools/local_mcp_bridge/README.md)。**稳定域名备注**：长期对接网页版 Gemini 与扩展协作需要固定不变的 HTTPS 域名，首选免费 Cloudflare Worker（`*.workers.dev`，零域名费且永久固定）或自有域名 Named Tunnel；临时 `trycloudflare.com` Quick Tunnel 重启即换址，仅适合首次尝鲜。
-- **浏览器桥接扩展＋本地队列（`tools/browser_bridge_server.py` + `tools/browser_bridge_cli.py` + `tools/browser_transcript_store.py` + `extensions/web-ai-bridge/`）**：零视觉识图、零抢剪贴板，支持强制跳新窗、向上语义 DOM 自检（模式/模型/MCP `@` 芯片不达标直接拒发）、保信封头正文单行压缩（`--keep-lines` 可选，扩展侧逐行安全写入 Quill 防丢行）、`task_id ↔ 永久网址` 自动绑定、`target_required` 防盲投、只读探针 `--inspect`、远程热重载 `--reload-ext`；内置 **1:1 实时对话留档与只读排障遥测（`live_state.json` + 独占 `.md` + `raw/*.jsonl`，强制令牌校验，支持 `--live-state` / `--list-transcripts`）**，工具授权保持人工确认；**单桌面后台已实测跑通**（单独开一个不最小化的浏览器窗口放后台或 `Win+Tab` 虚拟桌面，建议加 `--disable-backgrounding-occluded-windows --disable-renderer-backgrounding` 启动参数并把 `gemini.google.com` 加入「永不休眠」白名单；窗口被遮挡可通、最小化不可通）。
+- **浏览器桥接扩展＋本地队列（`tools/browser_bridge_server.py` + `tools/browser_bridge_cli.py` + `tools/browser_transcript_store.py` + `extensions/web-ai-bridge/`）**：零视觉识图、零抢剪贴板，支持**防误建新对话双层护栏**（`--new` 必须显式 `--allow-new`/`--confirmed-by` 且与 `--url`/`--title`/已绑定 `--task-id` 互斥）、**跨标签与侧边栏云端对话自动发现（`--tabs`）＋永久对话链接库（`catalog.json` / `--catalog` / `--title` 唯一命中定位，0 或 ≥2 命中严禁猜测）**、向上语义 DOM 自检（模式/模型/MCP `@` 芯片不达标直接拒发）、保信封头正文单行压缩（`--keep-lines` 可选，扩展侧逐行安全写入 Quill 防丢行）、`task_id ↔ 永久网址` 自动绑定、`target_required` 防盲投、只读 `--read` / `--inspect`、远程热重载 `--reload-ext`；内置 **1:1 实时对话留档 ＋ 后台非打扰按需/批量补档（`--archive` / `--archive-missing`，后台非激活标签页温和上滚拉档并自动关闭、忙态自动避让）** 与只读排障遥测（`live_state.json` + 独占 `.md` + `raw/*.jsonl`，强制令牌校验），工具授权保持人工确认；**单桌面后台常驻 Chrome/Edge 已实测跑通**（窗口被遮挡可通、最小化不可通）。
 - **Windows 第二交互桌面（`extras/second-desktop/`，进阶可选）**：**普通用户无需安装**（单桌面后台浏览器已可直接跑通）；仅适合有重度环境隔离需求或后续桌面级自动化的进阶玩家。利用独立纯净本地账户＋本机回环 `127.0.0.2` RDP 会话，把云端浏览器隔离在后台第二桌面，借助 Windows `127.0.0.1` 跨会话共享实现完全物理级隔离；本仓**不内置第三方二进制**，提供透明 PowerShell 账户/家庭版组策略/体检脚本、详细 AI 可执行排坑指南，以及上游开源多会话工具与可选 Sunshine 串流仓库导航。
 - 全链路总览见 [云端网页 AI 实时打通全案](docs/cloud-ai-realtime-bridge.md)。
 

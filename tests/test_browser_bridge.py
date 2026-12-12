@@ -102,7 +102,7 @@ class BrowserBridgeTest(unittest.TestCase):
         c1, _, r1 = self._req(
             "POST",
             "/enqueue",
-            {"new_chat": True, "task_id": "TASK-99", "text": "hello new", "require_mode": "任务", "require_model": "Pro"},
+            {"new_chat": True, "allow_new": True, "task_id": "TASK-99", "text": "hello new", "require_mode": "任务", "require_model": "Pro"},
             headers=auth,
         )
         self.assertEqual(c1, 200)
@@ -176,7 +176,7 @@ class BrowserBridgeTest(unittest.TestCase):
             [
                 sys.executable, cli,
                 "--base-url", dead_url,
-                "--new", "--task-id", "T1",
+                "--new", "--allow-new", "--task-id", "T1",
                 "--origin", "planner_bot",
                 "--file", str(msg_file),
                 "--dry-run",
@@ -256,7 +256,7 @@ class BrowserBridgeTest(unittest.TestCase):
         c1, _, r1 = self._req(
             "POST",
             "/enqueue",
-            {"new_chat": True, "task_id": "ONCE-1", "text": "only send once"},
+            {"new_chat": True, "allow_new": True, "task_id": "ONCE-1", "text": "only send once"},
             headers=auth,
         )
         self.assertEqual(c1, 200)
@@ -589,6 +589,7 @@ class BrowserBridgeTest(unittest.TestCase):
             origin="planner",
             sender="planner",
             new=True,
+            allow_new=True,
             no_mcp=False,
             require_mcp=False,
             allow_plain_mcp=False,
@@ -759,6 +760,200 @@ async function runCase(mode) {
         self.assertEqual(swallow["sendClicks"], 0)
         self.assertEqual(swallow["editorBuf"], "")
         self.assertIn("envelope_field_mismatch", swallow["res"]["detail"])
+
+    def test_new_chat_requires_confirmation_and_rejects_conflicts(self):
+        auth = {"X-Bridge-Token": "test-secret-token"}
+        # 1. 仅传 new_chat=True 未显式确认 allow_new/confirmed_by -> 400 拦截
+        c1, _, r1 = self._req(
+            "POST",
+            "/enqueue",
+            {"new_chat": True, "task_id": "GUARD-1", "text": "reply should not open new chat"},
+            headers=auth,
+        )
+        self.assertEqual(c1, 400)
+        self.assertEqual(r1.get("error"), "new_chat_confirmation_required")
+
+        # 2. new_chat=True 与 conversation_url 互斥 -> 400 conflicting_target
+        c2, _, r2 = self._req(
+            "POST",
+            "/enqueue",
+            {
+                "new_chat": True,
+                "allow_new": True,
+                "conversation_url": "https://gemini.google.com/app/convconflict01",
+                "text": "conflict",
+            },
+            headers=auth,
+        )
+        self.assertEqual(c2, 400)
+        self.assertEqual(r2.get("error"), "conflicting_target")
+
+        # 3. 先用 confirmed_by 成功绑定 task_id，再对同一 task_id 传 new_chat+allow_new 必须被 task_already_bound 拦下
+        c3, _, r3 = self._req(
+            "POST",
+            "/enqueue",
+            {"new_chat": True, "confirmed_by": "owner", "task_id": "GUARD-2", "text": "first msg"},
+            headers=auth,
+        )
+        self.assertEqual(c3, 200)
+        _, _, _ = self._req("GET", "/poll?ver=1.0.2", headers=auth)
+        ca, _, _ = self._req(
+            "POST",
+            "/ack",
+            {
+                "msg_id": r3["msg_id"],
+                "ok": True,
+                "detail": "ok",
+                "current_url": "https://gemini.google.com/app/convbound0001",
+                "data": {"title": "架构讨论"},
+            },
+            headers=auth,
+        )
+        self.assertEqual(ca, 200)
+
+        c4, _, r4 = self._req(
+            "POST",
+            "/enqueue",
+            {"new_chat": True, "allow_new": True, "task_id": "GUARD-2", "text": "oops new again"},
+            headers=auth,
+        )
+        self.assertEqual(c4, 400)
+        self.assertEqual(r4.get("error"), "task_already_bound")
+        self.assertEqual(r4.get("conversation_url"), "https://gemini.google.com/app/convbound0001")
+
+        # 4. CLI 传 --new 未带 --allow-new 直接 exit 4 拒发（离线不连服务）
+        cli = str(REPO / "tools" / "browser_bridge_cli.py")
+        proc = subprocess.run(
+            [sys.executable, cli, "--base-url", "http://127.0.0.1:1", "--new", "--text", "hi", "--dry-run"],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(json.loads(proc.stdout).get("error"), "new_chat_confirmation_required")
+
+    def test_catalog_strict_token_tabs_merge_and_cli_title_lookup(self):
+        auth = {"X-Bridge-Token": "test-secret-token"}
+
+        # 1. /catalog 纳入严格令牌路径：即使开启 allow_insecure_no_token 且未设令牌，仍必须 401
+        srv_insec, _ = BBS.create_server(
+            host="127.0.0.1",
+            port=0,
+            state_dir=self.tmp / "insec_cat",
+            config={"bridge_token": "", "allow_insecure_no_token": True},
+        )
+        p_insec = srv_insec.server_address[1]
+        th_insec = threading.Thread(target=srv_insec.serve_forever, daemon=True)
+        th_insec.start()
+        try:
+            for method, path, body in (
+                ("GET", "/catalog", None),
+                ("POST", "/catalog", {"items": []}),
+            ):
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                hdrs = {"Content-Type": "application/json"} if data is not None else {}
+                req = urllib.request.Request(f"http://127.0.0.1:{p_insec}{path}", data=data, headers=hdrs, method=method)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    NO_PROXY.open(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 401)
+        finally:
+            srv_insec.shutdown()
+            srv_insec.server_close()
+            th_insec.join(timeout=3)
+
+        # 2. POST /catalog 写入 + 过滤账号噪声标题 + 改名保留 title_history
+        c1, _, r1 = self._req(
+            "POST",
+            "/catalog",
+            {
+                "source": "sidebar",
+                "items": [
+                    {"conv_id": "catconv00001", "title": "协议设计旧名"},
+                    {"conv_id": "catconv00002", "title": "项目复盘 A"},
+                    {"conv_id": "catconv00003", "title": "项目复盘 B"},
+                    {"conv_id": "catconv00001", "title": "Google 账号： user@example.com"},
+                ],
+            },
+            headers=auth,
+        )
+        self.assertEqual(c1, 200)
+        self.assertEqual(r1["total"], 3)
+
+        # 改名后新旧标题均能命中，且噪声标题绝不污染 title_history
+        c2, _, _ = self._req(
+            "POST",
+            "/catalog",
+            {"source": "sidebar", "items": [{"conv_id": "catconv00001", "title": "协议设计新版"}]},
+            headers=auth,
+        )
+        self.assertEqual(c2, 200)
+
+        # action=tabs 的 ack 自动把 tabs + sidebar_chats 并入 catalog
+        ct, _, rt = self._req("POST", "/enqueue", {"action": "tabs"}, headers=auth)
+        self.assertEqual(ct, 200)
+        _, _, _ = self._req("GET", "/poll?ver=1.0.2", headers=auth)
+        ca, _, _ = self._req(
+            "POST",
+            "/ack",
+            {
+                "msg_id": rt["msg_id"],
+                "ok": True,
+                "detail": "tabs_ok",
+                "current_url": "https://gemini.google.com/app/catconv00004",
+                "data": {
+                    "tabs": [{"conv_id": "catconv00004", "title": "唯一研发讨论", "active": True}],
+                    "sidebar_chats": [{"conv_id": "catconv00005", "title": "侧边栏历史对话"}],
+                },
+            },
+            headers=auth,
+        )
+        self.assertEqual(ca, 200)
+
+        # 留档 /transcript 自动把 catalog 对应条目标为 archived=True
+        ctr, _, _ = self._req(
+            "POST",
+            "/transcript",
+            {
+                "conv_id": "catconv00004",
+                "url": "https://gemini.google.com/app/catconv00004",
+                "title": "唯一研发讨论",
+                "turns": [{"role": "user", "text": "hello"}, {"role": "model", "text": "hi"}],
+            },
+            headers=auth,
+        )
+        self.assertEqual(ctr, 200)
+
+        cq, _, rq = self._req("GET", "/catalog?archived=yes", headers=auth)
+        self.assertEqual(cq, 200)
+        self.assertEqual(rq["archived_count"], 1)
+        self.assertEqual(rq["items"][0]["conv_id"], "catconv00004")
+
+        # 3. CLI --title --catalog-only 唯一命中 / 旧名命中 / 0 命中 / 歧义 >=2 命中均符合硬约束
+        cli = str(REPO / "tools" / "browser_bridge_cli.py")
+        base_args = [sys.executable, cli, "--base-url", self.base, "--bridge-token", "test-secret-token"]
+
+        # 唯一命中（按旧标题也能搜到！）
+        p_ok = subprocess.run([*base_args, "--title", "协议设计旧名", "--catalog-only"], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr + p_ok.stdout)
+        d_ok = json.loads(p_ok.stdout)
+        self.assertEqual(d_ok["conv_id"], "catconv00001")
+        self.assertEqual(d_ok["title"], "协议设计新版")
+
+        # 0 命中 -> exit 3 title_not_found
+        p_miss = subprocess.run([*base_args, "--title", "不存在的关键词xyz", "--catalog-only"], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(p_miss.returncode, 3)
+        self.assertEqual(json.loads(p_miss.stdout).get("error"), "title_not_found")
+
+        # >=2 命中 -> exit 3 title_ambiguous，绝不猜
+        p_amb = subprocess.run([*base_args, "--title", "项目复盘", "--catalog-only"], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(p_amb.returncode, 3)
+        d_amb = json.loads(p_amb.stdout)
+        self.assertEqual(d_amb.get("error"), "title_ambiguous")
+        self.assertEqual(d_amb.get("count"), 2)
+
+        # --tabs / --catalog / --archive / --read dry-run 离线可用
+        for extra in (["--tabs"], ["--catalog"], ["--read"], ["--archive", "--url", "https://gemini.google.com/app/catconv00004"], ["--archive-missing"]):
+            p_dr = subprocess.run([sys.executable, cli, "--base-url", "http://127.0.0.1:1", "--dry-run", *extra], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(p_dr.returncode, 0, f"{extra}: {p_dr.stdout} {p_dr.stderr}")
+            self.assertTrue(json.loads(p_dr.stdout).get("dry_run"))
 
 
 if __name__ == "__main__":

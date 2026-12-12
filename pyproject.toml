@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "multi-ai-collab-kit"
-version = "1.0.1"
+version = "1.0.2"
 description = "Hub 核心治理框架（MAR 规则同步）与多端异构 AI 活窗/云端实时互联一体化协作套件"
 readme = "README.md"
 requires-python = ">=3.10"
