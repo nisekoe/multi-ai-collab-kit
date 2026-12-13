@@ -118,6 +118,8 @@ const DEFAULT_ALLOWED_REDIRECT_HOSTS = [
   "vertexaisearch.cloud.google.com",
   "oauth.googleusercontent.com",
   "oauth-redirect.googleusercontent.com",
+  "oauth-redirect-sandbox.googleusercontent.com",
+  "oauth-redirect-test.googleusercontent.com",
   "chatgpt.com",
   "platform.openai.com",
   "claude.ai",
