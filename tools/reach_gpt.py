@@ -502,7 +502,7 @@ def with_prefix(text: str, nonce: str = "") -> str:
     return origin + "\n" + head + "\n\n" + body
 
 
-def main(argv=None, *, selected=False, confirmed=False, from_addr="", task_id="") -> int:
+def main(argv=None, *, selected=False, confirmed=False, from_addr="", task_id="", reply_mode="required") -> int:
     ap = argparse.ArgumentParser(description="桌面助手 → GPT 桌面端（Codex thread）")
     ap.add_argument("--text", help="要说的话（短）")
     ap.add_argument("--file", help="从文件读正文（长文本/中文多一律用它）")
@@ -738,6 +738,7 @@ def main(argv=None, *, selected=False, confirmed=False, from_addr="", task_id=""
                 text, to_addr=msg_envelope.addr("codex", key[1], key[2]),
                 peer_agent="desktop_bot", from_addr=from_addr, task_id=task_id,
                 msg_id=f"dispatch-{args.nonce}" if args.nonce else "",
+                reply_mode=reply_mode,
             )
         else:
             body = text if args.no_prefix else with_prefix(text, args.nonce)
@@ -985,7 +986,8 @@ def _register_created_window(reg_path: str, thread_id: str, cwd: str, title: str
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
-def new_window_body(raw_body: str, *, from_addr: str = "", task_id: str = "") -> str:
+def new_window_body(raw_body: str, *, from_addr: str = "", task_id: str = "",
+                    reply_mode: str = "required") -> str:
     match = re.search(r"peer_agent=([A-Za-z0-9_\-]+)", ORIGIN_LINE)
     norm_from = msg_envelope.normalize_addr(from_addr) if from_addr else ""
     to_addr = f"codex|{LOCAL_HOST_ID}|new"
@@ -997,8 +999,8 @@ def new_window_body(raw_body: str, *, from_addr: str = "", task_id: str = "") ->
         peer_agent=match.group(1) if match else "desktop_bot",
     )
     body = raw_body
-    if norm_from:
-        body = msg_envelope.append_reply_card(body, from_addr=norm_from, to_addr=to_addr)
+    if norm_from or reply_mode == "none":
+        body = msg_envelope.append_reply_card(body, from_addr=norm_from, to_addr=to_addr, reply_mode=reply_mode)
     return msg_envelope.wrap(body, envelope)
 
 

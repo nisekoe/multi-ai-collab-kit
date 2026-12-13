@@ -138,6 +138,7 @@ def build_delegate_command(
     browser_model: str = "",
     browser_title: str = "",
     allow_new: bool = False,
+    no_reply: bool = False,
     dry_run: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """构造底层适配器的确定性命令与环境变量（不执行，且绝不自动提升 confirmed 确认等级）。"""
@@ -151,7 +152,11 @@ def build_delegate_command(
         cmd = [py, str(HERE / "reach_dsh.py"), "--file", str(body_file)]
         if mode in ("steer", "queue"):
             cmd += ["--mode", mode]
-        if target_id:
+        if new_chat:
+            cmd += ["--new", "--no-ask"]
+            if cwd:
+                cmd += ["--cwd", cwd]
+        elif target_id:
             cmd += ["--session-id", target_id, "--no-ask"]
         elif ask:
             cmd.append("--ask")
@@ -161,6 +166,8 @@ def build_delegate_command(
             cmd += ["--task-id", task_id]
         if from_agent:
             cmd += ["--origin", from_agent]
+        if no_reply:
+            cmd.append("--no-reply")
         if dry_run:
             cmd.append("--dry-run")
         return cmd, env_extra
@@ -190,17 +197,36 @@ def build_delegate_command(
             cmd.append("--ask")
         if from_addr:
             cmd += ["--from-addr", from_addr]
+        if no_reply:
+            cmd.append("--no-reply")
         if dry_run:
             cmd.append("--dry-run")
         return cmd, env_extra
 
     if platform == "antigravity":
+        if new_chat:
+            cmd = [py, str(HERE / "ask_card.py"), "--from-antigravity", "--new", "--send-file", str(body_file), "--no-wait"]
+            if cwd:
+                cmd += ["--new-workspace", cwd]
+            if from_agent:
+                cmd += ["--peer-agent", from_agent]
+            if from_addr:
+                cmd += ["--from-addr", from_addr]
+            if no_reply:
+                cmd.append("--no-reply")
+            if dry_run:
+                cmd.append("--dry-run")
+            return cmd, env_extra
         if target_id:
             # 直接在进程内委托 AntigravityAdapter.deliver，显式传递 confirmed（绝不隐式升级为 True）
             return ["__inproc__:antigravity_adapter.deliver", target_id], env_extra
         cmd = [py, str(HERE / "ask_card.py"), "--from-antigravity", "--send-file", str(body_file)]
         if from_agent:
             cmd += ["--peer-agent", from_agent]
+        if from_addr:
+            cmd += ["--from-addr", from_addr]
+        if no_reply:
+            cmd.append("--no-reply")
         return cmd, env_extra
 
     if platform == "browser":
@@ -226,6 +252,8 @@ def build_delegate_command(
             cmd += ["--mode", browser_mode]
         if browser_model:
             cmd += ["--model", browser_model]
+        if no_reply:
+            cmd.append("--no-reply")
         if wait_sec > 0:
             cmd += ["--wait", str(wait_sec)]
         if dry_run:
@@ -257,8 +285,9 @@ def main(argv=None) -> int:
     ap.add_argument("--task-id", default="", help="任务号（用于绑定/复用会话或远端任务包）")
     ap.add_argument("--cwd", default="", help="新建对话的工作目录（主要供 codex --new 使用）")
     ap.add_argument("--mode", default="", help="投递模式（dsh: steer/queue；codex: queue/sync）")
-    ap.add_argument("--new", action="store_true", help="新建对话并投递首条（codex / browser）")
+    ap.add_argument("--new", "--new-window", dest="new", action="store_true", help="新建对话并投递首条（dsh / codex / antigravity / browser）")
     ap.add_argument("--allow-new", action="store_true", help="配合 browser --new 显式确认允许新建对话")
+    ap.add_argument("--no-reply", action="store_true", help="显式声明无需跨窗回信（回信卡标「无需回信」且不附回传命令；默认完成后回传原窗）")
     ap.add_argument("--ask", action="store_true", help="目标未指定时弹桌面选窗卡片")
     ap.add_argument("--url", default="", help="browser 平台精确对话 URL")
     ap.add_argument("--title", default="", help="browser 平台按标题模糊匹配唯一对话")
@@ -324,6 +353,7 @@ def main(argv=None) -> int:
             browser_model=args.browser_model.strip(),
             browser_title=args.title.strip(),
             allow_new=bool(args.allow_new),
+            no_reply=bool(args.no_reply),
             dry_run=bool(args.dry_run),
         )
 
@@ -365,6 +395,7 @@ def main(argv=None) -> int:
                 allow_running=True,
                 force_busy=True,
                 wait_for_reply=False,
+                reply_mode="none" if args.no_reply else "required",
             )
             if args.json:
                 print(json.dumps({

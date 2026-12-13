@@ -693,12 +693,38 @@ class AntigravityDirectClient:
         return self._call(LEGACY_SVC, "SendUserCascadeMessage", payload, inst=inst)
 
 
+def _extract_step_text(step: Dict[str, Any]) -> Tuple[str, str]:
+    """将 Antigravity 轨迹步抽成 (role_tag, readable_text)，供 --tail 一行直读。"""
+    stype = str(step.get("type") or "")
+    if stype == "CORTEX_STEP_TYPE_USER_INPUT":
+        ui = step.get("userInput") or {}
+        items = ui.get("items") if isinstance(ui, dict) else []
+        parts = [str(it.get("text") or "") for it in (items or []) if isinstance(it, dict) and it.get("text")]
+        text = "".join(parts) or str(ui.get("userResponse") or "")
+        return "USER", text.strip()
+    if stype == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+        pr = step.get("plannerResponse") or {}
+        text = str(pr.get("modifiedResponse") or pr.get("response") or "")
+        return "PLANNER", text.strip()
+    if stype == "CORTEX_STEP_TYPE_ERROR_MESSAGE":
+        em = step.get("errorMessage") or {}
+        err = em.get("error") if isinstance(em, dict) else {}
+        text = str((err or {}).get("shortError") or (err or {}).get("userErrorMessage") or em.get("message") or "")
+        return "ERROR", text.strip()
+    short_type = stype.removeprefix("CORTEX_STEP_TYPE_") or "STEP"
+    return short_type, ""
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Antigravity LS 直连只读自检", allow_abbrev=False)
+    parser = argparse.ArgumentParser(description="Antigravity LS 直连只读自检与轨迹读取", allow_abbrev=False)
     parser.add_argument("--target-app", default="", help="过滤指定 appDataDir（默认全部）")
     parser.add_argument("--health", action="store_true", help="输出本机 Antigravity 健康摘要（JSON）")
+    parser.add_argument("--conv-id", default="", help="指定对话 ID（配合 --tail；默认取 ANTIGRAVITY_CONVERSATION_ID）")
+    parser.add_argument("--tail", type=int, default=0, help="只读打印指定对话最后 N 步正文（如 --tail 8）")
+    parser.add_argument("--max-chars", type=int, default=1200, help="配合 --tail 每步最大打印字符数（默认 1200）")
     parser.add_argument("--list", action="store_true", help="列出活跃对话摘要（ID、状态与标题）")
     parser.add_argument("--limit", type=int, default=20, help="配合 --list 时的最大展示条数（默认 20）")
+    parser.add_argument("--json", action="store_true", help="配合 --tail / --list 输出 JSON")
     args = parser.parse_args(argv)
     t0 = time.perf_counter()
     instances = discover_ls(target_app=args.target_app)
@@ -709,6 +735,32 @@ def main(argv=None) -> int:
         payload["discoverMs"] = round(ms, 1)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload.get("status") == "ok" else 2
+    if args.tail > 0:
+        cid = (args.conv_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+        if not cid:
+            print("请指定 --conv-id <convId>（或设置 ANTIGRAVITY_CONVERSATION_ID）", file=sys.stderr)
+            return 2
+        data = client.get_steps_tail(cid, tail=args.tail)
+        if args.json:
+            print(json.dumps({"convId": cid, **data}, ensure_ascii=False, indent=2))
+            return 0
+        offset = int(data.get("offset") or 0)
+        total = int(data.get("stepCount") or 0)
+        steps = data.get("steps") or []
+        max_chars = max(80, int(args.max_chars or 1200))
+        print(f"# convId={cid}  stepCount={total}  showing={offset}..{offset + max(0, len(steps) - 1)}")
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            idx = offset + i
+            status = str(step.get("status") or "").removeprefix("CORTEX_STEP_STATUS_")
+            role, text = _extract_step_text(step)
+            if text:
+                body = text if len(text) <= max_chars else (text[:max_chars] + f"…（共 {len(text)} 字）")
+                print(f"\n--- #{idx} [{role}] ({status}) ---\n{body}")
+            else:
+                print(f"--- #{idx} [{role}] ({status}) ---")
+        return 0
     print(f"discover_ls: {len(instances)} alive in {ms:.1f} ms")
     for inst in instances:
         print(f"  pid={inst.pid} scheme={inst.scheme} http={inst.http_port} https={inst.https_port} app={inst.app_data_dir}")
@@ -717,14 +769,20 @@ def main(argv=None) -> int:
     convs = client.get_conversations().get("trajectorySummaries") or {}
     print(f"conversations: {len(convs)}")
     if args.list:
+        rows = []
         shown = 0
         for cid, summary in convs.items():
             if shown >= max(1, args.limit):
                 break
-            title = str(summary.get("summary") or summary.get("title") or "").replace("\n", " ").strip()[:60]
+            ann = summary.get("annotations") if isinstance(summary.get("annotations"), dict) else {}
+            title = str(ann.get("title") or summary.get("summary") or summary.get("title") or "").replace("\n", " ").strip()[:60]
             status = str(summary.get("status") or "")
-            print(f"  {cid}  [{status}]  {title}")
+            rows.append({"convId": cid, "status": status, "title": title})
+            if not args.json:
+                print(f"  {cid}  [{status}]  {title}")
             shown += 1
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
     return 0
 
 

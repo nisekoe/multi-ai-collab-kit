@@ -171,6 +171,69 @@ def _ask_desktop_via_card(m: dict, got: dict, timeout: float = 300.0) -> dict | 
             continue
     return None
 
+
+def _resolve_new_session_params(
+    m: dict,
+    *,
+    cwd: str = "",
+    workspace_id: str = "",
+    agent_preset: str = "",
+) -> dict:
+    """合并通道默认工作区/预设与命令行覆写参数。"""
+    opt = dsh_draft.build_new_session_option(m, [])
+    eff_ws_id = (workspace_id or "").strip() or ("" if (cwd or "").strip() else str(opt.get("workspace_id") or "").strip())
+    eff_cwd = (cwd or "").strip() or ("" if eff_ws_id else str(opt.get("cwd") or "").strip())
+    eff_preset = (agent_preset or "").strip() or str(opt.get("agent_preset") or "").strip()
+    return {
+        "workspace_id": eff_ws_id,
+        "cwd": eff_cwd,
+        "agent_preset": eff_preset,
+        "description": str(opt.get("description") or ""),
+    }
+
+
+def _create_new_desktop_session(
+    m: dict,
+    *,
+    cwd: str = "",
+    workspace_id: str = "",
+    agent_preset: str = "",
+) -> tuple[dict, dict]:
+    """通过 Harbor 直接新建 DSH 会话并刷新身份复验，返回 (resolve_result, create_result)。"""
+    params = _resolve_new_session_params(m, cwd=cwd, workspace_id=workspace_id, agent_preset=agent_preset)
+    created = dsh_draft.request_new_session_from_channel(
+        cwd=params["cwd"],
+        workspace_id=params["workspace_id"],
+        agent_preset=params["agent_preset"],
+    )
+    created_sid = str(created.get("sessionId") or "").strip()
+    if created.get("created") and created_sid:
+        print("已在 DSH 直接新建会话 %s…，正在刷新身份并直投…" % created_sid[:20])
+        res: dict = {"ok": False, "error": "new_session_verify_failed", "sessionId": created_sid}
+        for wait_i in range(3):
+            try:
+                CP.refresh_identity(force=True)
+            except Exception:
+                pass
+            res = CP.resolve_desktop_session(m, explicit=created_sid)
+            if res.get("ok"):
+                basis = list(res.get("basis") or [])
+                if "new_window" not in basis:
+                    basis.insert(0, "new_window")
+                res["basis"] = basis
+                res["createdNewSession"] = True
+                return res, created
+            if wait_i < 2:
+                time.sleep(0.3)
+        return res, created
+    return {
+        "ok": False,
+        "error": "new_session_failed",
+        "detail": str(created.get("error") or "Harbor 新建会话失败"),
+        "opened": bool(created.get("opened")),
+    }, created
+
+
 RECEIPT = str(DR.receipt_path("desktop_bot"))  # 兼容旧读法；写入走 DR.record
 
 
@@ -197,6 +260,11 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="只报会投给哪个会话，不真发")
     ap.add_argument("--whoami", action="store_true", help="只报解析结果与依据")
     ap.add_argument("--session-id", help="明确指定目标会话（仍然要过身份校验）")
+    ap.add_argument("--new", "--new-window", dest="new_window", action="store_true",
+                    help="奉命直接通过 Harbor 新建 DSH 窗口并投递（不弹选窗卡；Harbor 不可用时再降级提示或走卡片）")
+    ap.add_argument("--cwd", default="", help="配合 --new 指定新建 DSH 会话的工作目录（可选）")
+    ap.add_argument("--workspace-id", default="", help="配合 --new 指定新建 DSH 会话的 workspaceId（可选）")
+    ap.add_argument("--agent-preset", default="", help="配合 --new 指定新建 DSH 会话的 agentPreset（可选）")
     ap.add_argument("--task-id", default="", help="同一件事的号（可选；不填就不带）")
     ap.add_argument("--reply-to", default="", help="回的是哪一条 msgId（可选）")
     ap.add_argument("--from", dest="from_sid",
@@ -205,12 +273,35 @@ def main(argv=None) -> int:
                     help="发件同僚 AI 名（如 review_bot/gpt）；正文首行加 ORIGIN 信任名牌（P1-3）")
     ap.add_argument("--from-addr", default="",
                     help="发件地址 腿|主机|会话（默认 harbor|local|<发件会话>；云端成员可传 web_ai|cloud|mcp）")
-    ap.add_argument("--ask", action="store_true",
+    ap.add_argument("--ask", dest="ask", action="store_true",
                     help="目标缺失/归档/歧义时弹系统选窗卡片请用户点选、唤起 DSH 或重扫")
+    ap.add_argument("--no-ask", dest="ask", action="store_false",
+                    help="关闭自动选窗卡片，改为命令行列出候选或直接退出（供纯脚本场景）")
+    ap.add_argument("--no-reply", action="store_true",
+                    help="显式声明无需跨窗回信（回信卡标「无需回信」且不附回传命令；默认要求完成后回传原窗）")
     ap.add_argument("--card-timeout", type=float, default=300.0,
                     help="等待选窗卡片的秒数（默认 300）")
     args = ap.parse_args(argv)
     _QUERY["on"] = bool(getattr(args, "whoami", False) or getattr(args, "dry_run", False))
+
+    if args.new_window and (args.session_id or "").strip():
+        print("参数冲突：--new/--new-window 与 --session-id 不能同时使用。")
+        return 2
+
+    text_body = ""
+    if not _QUERY["on"]:
+        text_body = args.text or ""
+        if args.file:
+            try:
+                with open(args.file, encoding="utf-8-sig") as f:
+                    text_body = f.read()
+            except OSError as exc:
+                print("读不到正文文件：%s" % exc)
+                return 2
+        text_body = (text_body or "").strip()
+        if args.new_window and not text_body:
+            print("要有话可说：--new 必须同时提供非空的 --text 或 --file（避免建出空窗）")
+            return 2
 
     try:
         m = CP.desktop_bot()
@@ -219,17 +310,68 @@ def main(argv=None) -> int:
         print("  正本：_state\\通道.json；自检：python tools\\channel_params.py")
         return 2
 
-    got = CP.resolve_desktop_session(m, explicit=(args.session_id or "").strip())
-    if (not got.get("ok")) and args.ask and not (args.session_id or "").strip():
-        err_try = str(got.get("error") or "")
-        if err_try in ("binding_invalid", "ambiguous", "target_archived", "no_target", "no session"):
-            try:
-                picked_got = _ask_desktop_via_card(m, got, timeout=args.card_timeout)
-            except Exception as exc:  # noqa: BLE001
-                print("调系统选窗卡片失败：%s" % exc)
-                picked_got = None
-            if picked_got is not None:
-                got = picked_got
+    if args.new_window:
+        if _QUERY["on"]:
+            params = _resolve_new_session_params(
+                m,
+                cwd=args.cwd,
+                workspace_id=args.workspace_id,
+                agent_preset=args.agent_preset,
+            )
+            print("目标模式：直建新 DSH 窗口（不弹选窗卡）")
+            print("港湾地址：%s｜workspace_id=%s｜cwd=%s｜agent_preset=%s"
+                  % (m.get("base") or "", params["workspace_id"] or "(auto)",
+                     params["cwd"] or "(auto)", params["agent_preset"] or "(default)"))
+            if args.dry_run:
+                print("（dry-run，未建窗、未投递）")
+            return 0
+        got, created_res = _create_new_desktop_session(
+            m,
+            cwd=args.cwd,
+            workspace_id=args.workspace_id,
+            agent_preset=args.agent_preset,
+        )
+        if not got.get("ok"):
+            err_msg = str(got.get("detail") or got.get("error") or "Harbor 新建会话失败")
+            print("通过 Harbor 直接新建 DSH 窗口失败：%s" % err_msg)
+            if created_res.get("opened"):
+                print("  已降级通过 dsh://open 唤起 DSH 桌面端到前台。")
+            if args.ask:
+                print("  将降级弹出选窗卡片（可在 DSH 手动建窗后点「重新扫描并投递」）。")
+                try:
+                    fallback_got = CP.resolve_desktop_session(m, explicit="")
+                except Exception:  # noqa: BLE001
+                    fallback_got = got
+                try:
+                    picked_got = _ask_desktop_via_card(m, fallback_got, timeout=args.card_timeout)
+                except Exception as exc:  # noqa: BLE001
+                    print("调系统选窗卡片失败：%s" % exc)
+                    picked_got = None
+                if picked_got is not None:
+                    got = picked_got
+            if not got.get("ok"):
+                record({
+                    "at": _stamp(),
+                    "ok": False,
+                    "error": str(got.get("error") or "new_session_failed"),
+                    "detail": err_msg,
+                    "stage": "new_session",
+                    "reason": DR.normalize(str(got.get("error") or "new_session_failed")),
+                    "result_known": True,
+                })
+                return 2
+    else:
+        got = CP.resolve_desktop_session(m, explicit=(args.session_id or "").strip())
+        if (not got.get("ok")) and args.ask and (not _QUERY["on"]) and not (args.session_id or "").strip():
+            err_try = str(got.get("error") or "")
+            if err_try in ("binding_invalid", "ambiguous", "target_archived", "no_target", "no session"):
+                try:
+                    picked_got = _ask_desktop_via_card(m, got, timeout=args.card_timeout)
+                except Exception as exc:  # noqa: BLE001
+                    print("调系统选窗卡片失败：%s" % exc)
+                    picked_got = None
+                if picked_got is not None:
+                    got = picked_got
     if not got.get("ok"):
         err = str(got.get("error") or "")
         detail = str(got.get("detail") or "")
@@ -321,27 +463,24 @@ def main(argv=None) -> int:
             print("（dry-run，未投递）")
         return 0
 
-    text = args.text or ""
-    if args.file:
-        try:
-            with open(args.file, encoding="utf-8-sig") as f:
-                text = f.read()
-        except OSError as exc:
-            print("读不到正文文件：%s" % exc)
-            return 2
-    text = (text or "").strip()
+    text = text_body
     if not text:
         print("要有话可说：给 --text 或 --file")
         return 2
 
     sender = (args.from_sid or CP.my_session_id() or "").strip()
-    from_addr = (getattr(args, "from_addr", "") or "").strip() or (ME.addr("harbor", "local", sender) if sender else "")
+    from_addr = ME.infer_from_addr(getattr(args, "from_addr", ""), from_session=sender)
+    to_addr = ME.addr("harbor", "local", sid)
+    reply_mode = "none" if getattr(args, "no_reply", False) else "required"
+    text, _ = ME.ensure_tier_tag(text)
+    if from_addr or reply_mode == "none":
+        text = ME.append_reply_card(text, from_addr=from_addr, to_addr=to_addr, reply_mode=reply_mode)
     env = ME.new_envelope(
         task_id=getattr(args, "task_id", ""),
         reply_to=getattr(args, "reply_to", ""),
         peer_agent=getattr(args, "origin", ""),
         from_addr=from_addr,
-        to_addr=ME.addr("harbor", "local", sid),
+        to_addr=to_addr,
     )
     text = ME.wrap(text, env)
     payload = {"sessionId": sid, "text": text, "mode": args.mode, "expect": "desktop"}
@@ -352,6 +491,7 @@ def main(argv=None) -> int:
     resp = resp or {}
     stock = {"at": _stamp(), "targetSessionId": sid, "role": got.get("role"),
              "basis": basis, "mode": args.mode, "chars": len(text), "http": status,
+             "createdNewSession": bool(got.get("createdNewSession")),
              "msgId": env["msgId"], "taskId": env.get("taskId"), "replyTo": env.get("replyTo"),
              "peerAgent": env.get("peerAgent"), "fromAddr": env.get("from", "")}
 

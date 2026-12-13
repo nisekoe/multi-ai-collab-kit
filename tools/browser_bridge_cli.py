@@ -293,20 +293,21 @@ def build_send_payload(args, cfg: dict) -> tuple[int, dict]:
 
     from_addr = str(getattr(args, "from_addr", "") or "").strip()
     from_title = str(getattr(args, "from_title", "") or "").strip()
-    if from_addr:
-        try:
-            import msg_envelope as ME  # local sibling
-            norm_from = ME.normalize_addr(from_addr)
-            if norm_from:
-                raw_text = ME.append_reply_card(
-                    raw_text,
-                    from_addr=norm_from,
-                    to_addr="cloud|web_ai|mcp",
-                    sender_title=from_title,
-                    one_line=True,
-                )
-        except Exception:
-            pass
+    reply_mode = "none" if bool(getattr(args, "no_reply", False)) else "required"
+    try:
+        import msg_envelope as ME  # local sibling
+        from_addr = ME.infer_from_addr(from_addr)
+        if from_addr or reply_mode == "none":
+            raw_text = ME.append_reply_card(
+                raw_text,
+                from_addr=from_addr,
+                to_addr="cloud|web_ai|mcp",
+                sender_title=from_title,
+                one_line=True,
+                reply_mode=reply_mode,
+            )
+    except Exception:
+        pass
 
     keep_lines = bool(getattr(args, "keep_lines", False))
     if not keep_lines:
@@ -367,7 +368,7 @@ def main(argv=None) -> int:
     ap.add_argument("--base-url", default=None, help="桥接服务地址（默认 http://127.0.0.1:8796）")
     ap.add_argument("--config", default=None, help="browser-bridge.json 配置文件路径")
     ap.add_argument("--bridge-token", default="", help="可选本地鉴权头 X-Bridge-Token（也可通过 BROWSER_BRIDGE_TOKEN 配置）")
-    ap.add_argument("--new", action="store_true", help="新建对话（必须显式配合 --allow-new 或 --confirmed-by，防止回信误建）")
+    ap.add_argument("--new", "--new-window", dest="new", action="store_true", help="新建对话（必须显式配合 --allow-new 或 --confirmed-by，防止回信误建）")
     ap.add_argument("--allow-new", action="store_true", help="显式确认允许新建对话（仅用户明确要求新建时使用）")
     ap.add_argument("--confirmed-by", default="", help="显式新建确认人，等价于 --allow-new")
     ap.add_argument("--no-ask", action="store_true", help="非交互模式（找不到目标立即停下，不猜不新建）")
@@ -379,6 +380,7 @@ def main(argv=None) -> int:
     ap.add_argument("--mention-match", default="", help="匹配下拉项与已挂芯片的关键词（如 'My Hub Mcp'）")
     ap.add_argument("--from-addr", default="", help="发件方回程地址（leg/host/session 或 leg|host|session），自动附带标准回信卡")
     ap.add_argument("--from-title", default="", help="发件窗口可读标题（写入回信卡，防回错旧窗）")
+    ap.add_argument("--no-reply", action="store_true", help="显式声明无需跨窗回信（回信卡标「无需回信」且不附回传命令；默认完成后回传原窗）")
     ap.add_argument("--url", default="", help="精确目标对话 URL")
     ap.add_argument("--title", default="", help="按对话标题模糊查找唯一对话（不带正文则只查不发；唯一命中可续投或留档）")
     ap.add_argument("--text", default="", help="消息正文")

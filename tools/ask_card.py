@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -14,8 +15,59 @@ from urllib.request import ProxyHandler, Request, build_opener
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+import msg_envelope  # noqa: E402
 import paths  # noqa: E402
 import service_ensure  # noqa: E402
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def normalize_workspace_uri(raw_path: str, default_uri: str = "") -> str:
+    """将本地目录或 file:// URI 统一规整为 Antigravity 接受的 file:/// URI。"""
+    s = (raw_path or "").strip()
+    if not s:
+        return default_uri or _default_new_workspace()
+    if s.lower().startswith("file://"):
+        return s
+    norm = s.replace("\\", "/").rstrip("/")
+    if len(norm) >= 2 and norm[1] == ":":
+        norm = norm[0].lower() + norm[1:]
+    return "file:///" + norm.lstrip("/")
+
+
+def resolve_direct_antigravity_target(adapter, want: str):
+    """按 UUID / 别名 / 精确标题 / 唯一关键词直解析目标 Antigravity 窗口（0 命中或多窗重名拒猜）。"""
+    import antigravity_adapter
+
+    if _UUID_RE.match(want):
+        res = adapter.resolve(explicit_id=want)
+        return res.ok, res.candidate, res.matched_by, res.code, res.detail, res.candidates
+
+    res = adapter.resolve(alias_or_name=want)
+    if res.ok and res.candidate is not None:
+        return True, res.candidate, res.matched_by, res.code, res.detail, res.candidates
+
+    if res.matched_by == "truncated_block" and len(res.candidates) == 1:
+        cand = res.candidates[0]
+        if antigravity_adapter.normalize_text(cand.display_title) == antigravity_adapter.normalize_text(want):
+            vr = adapter.verify_target(cand.id, require_whitelist=False)
+            if vr.ok and vr.candidate is not None:
+                return True, vr.candidate, "exact_title_confirmed", 0, "ok", [vr.candidate]
+            return False, vr.candidate, vr.reason, vr.code, vr.detail, [cand]
+
+    if res.code != antigravity_adapter.EXIT_AMBIGUOUS:
+        kw_res = adapter.resolve(keyword=want)
+        if kw_res.ok and kw_res.candidate is not None:
+            return True, kw_res.candidate, kw_res.matched_by, kw_res.code, kw_res.detail, kw_res.candidates
+        if kw_res.matched_by == "truncated_block" and len(kw_res.candidates) == 1:
+            cand = kw_res.candidates[0]
+            vr = adapter.verify_target(cand.id, require_whitelist=False)
+            if vr.ok and vr.candidate is not None:
+                return True, vr.candidate, "unique_keyword_confirmed", 0, "ok", [vr.candidate]
+            return False, vr.candidate, vr.reason, vr.code, vr.detail, [cand]
+        res = kw_res
+
+    return False, res.candidate, res.matched_by, res.code, res.detail, res.candidates
 
 
 def _request_card(payload: dict, flat_options: list[dict], timeout: float) -> dict | None:
@@ -221,23 +273,155 @@ def antigravity_groups(limit_each: int = 6, *, binding: str = "") -> list[dict]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="向宿主卡片服务请求 Antigravity 选窗（可选一步直投）")
+    parser = argparse.ArgumentParser(description="Antigravity 选窗与直投/奉命直建新窗入口")
     parser.add_argument("--from-antigravity", required=True, action="store_true")
     parser.add_argument("--binding", default="")
     parser.add_argument("--title", default="选择对话窗口")
     parser.add_argument("--asker", default="assistant")
     parser.add_argument("--timeout", type=float, default=300.0)
-    parser.add_argument("--send-file", default="", help="选完后直接把该文件内容投递到所选窗口（带人点名确认）")
-    parser.add_argument("--send-text", default="", help="选完后直接把该文本投递到所选窗口（带人点名确认）")
+    parser.add_argument("--send-file", default="", help="把该文件内容投递到目标窗口（带人点名确认）")
+    parser.add_argument("--send-text", default="", help="把该文本投递到目标窗口（带人点名确认）")
     parser.add_argument("--peer-agent", default="desktop_bot", help="发件同僚名（配合 --send-file/--send-text）")
-    parser.add_argument("--from-addr", default="", help="回程地址（配合 --send-file/--send-text）")
+    parser.add_argument("--from-addr", default="", help="回程地址（默认自动推导）")
+    parser.add_argument("--no-reply", action="store_true",
+                        help="显式声明无需跨窗回信（回信卡标「无需回信」且不附回传命令；默认要求完成后回传原窗）")
     parser.add_argument("--no-wait", action="store_true", help="投递后不等待对方回复")
+    parser.add_argument("--new", "--new-window", dest="new_window", action="store_true",
+                        help="奉命跳过选窗卡，直接按 --new-workspace 新建 Antigravity 窗口并投递")
+    parser.add_argument("--target", default="",
+                        help="跳过选窗卡，直接按会话 UUID / 别名 / 精确标题 / 唯一关键词投递")
+    parser.add_argument("--reply-to", default="",
+                        help="跳过选窗卡，按来件回程地址 antigravity/antigravity/<convId>（也兼容 |/:）回信直投")
+    parser.add_argument("--confirmed-by", default="",
+                        help="人工点名或授权新建确认人（直投/直建默认 user）")
+    parser.add_argument("--basis", default="direct_instruction",
+                        help="人工点名或授权新建依据（写入回执审计字段）")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="只演练目标解析与校验，不弹卡、不建窗、不真发")
     parser.add_argument("--new-workspace", default="",
-                        help="卡片里「新建窗口」用的工作区 URI（默认取 ANTIGRAVITY_NEW_WORKSPACE / 已配置工作根 / 当前目录）")
+                        help="新建窗口用的工作区路径或 file:/// URI（默认取 ANTIGRAVITY_NEW_WORKSPACE / 已配置工作根 / 当前目录）")
     parser.add_argument("--no-new", action="store_true",
                         help="卡片里不给「新建窗口」选项（默认提供，三端统一）")
     args = parser.parse_args(argv)
-    new_workspace = args.new_workspace.strip() or _default_new_workspace()
+
+    target_arg = (args.target or "").strip()
+    reply_to_arg = (args.reply_to or "").strip()
+    if args.new_window and (target_arg or reply_to_arg):
+        print("参数冲突：--new/--new-window 不能与 --target 或 --reply-to 同时使用。", file=sys.stderr)
+        return 2
+    if target_arg and reply_to_arg:
+        print("参数冲突：--target 与 --reply-to 不能同时使用。", file=sys.stderr)
+        return 2
+
+    body = args.send_text or ""
+    if args.send_file:
+        try:
+            body = Path(args.send_file).read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            print(f"读不到正文文件：{exc}", file=sys.stderr)
+            return 2
+
+    eff_from_addr = msg_envelope.infer_from_addr(args.from_addr) or None
+    reply_mode = "none" if args.no_reply else "required"
+    new_workspace = normalize_workspace_uri(args.new_workspace, _default_new_workspace())
+
+    if args.new_window:
+        if args.dry_run:
+            out = {
+                "ok": True,
+                "mode": "create_new",
+                "dry_run": True,
+                "workspace": new_workspace,
+                "from_addr": eff_from_addr or "",
+                "has_body": bool(body.strip()),
+                "note": "dry-run 演练通过（正式发送将直接新建 Antigravity 窗口并投递，不弹卡片）",
+            }
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+        try:
+            target = create_conversation(new_workspace)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"新建窗口失败：{exc}", file=sys.stderr)
+            return 5
+        out: dict = {"mode": "create_new", "workspace": new_workspace, "target": target, "created": target}
+        if body.strip():
+            import antigravity_adapter
+            adapter = antigravity_adapter.AntigravityAdapter()
+            code, info = adapter.deliver(
+                target,
+                body,
+                peer_agent=args.peer_agent,
+                binding=target,
+                from_addr=eff_from_addr,
+                confirmed=True,
+                confirmed_by=(args.confirmed_by or "user").strip(),
+                confirmed_basis=f"direct_new:{args.basis}",
+                wait_for_reply=not args.no_wait,
+                dry_run=False,
+                reply_mode=reply_mode,
+            )
+            out["delivery"] = info
+            print(json.dumps(out, ensure_ascii=False))
+            return code
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if reply_to_arg or target_arg:
+        want = target_arg
+        mode_tag = "direct_target"
+        if reply_to_arg:
+            route = msg_envelope.split_addr(reply_to_arg)
+            if route.get("leg") != "antigravity" or not route.get("sessionId"):
+                print(f"--reply-to 必须指向 antigravity 会话地址（如 antigravity/antigravity/<convId>）：{reply_to_arg}", file=sys.stderr)
+                return 2
+            want = route["sessionId"]
+            mode_tag = "reply_to"
+        import antigravity_adapter
+        adapter = antigravity_adapter.AntigravityAdapter()
+        ok, cand, matched_by, code, detail, candidates = resolve_direct_antigravity_target(adapter, want)
+        if not ok or cand is None:
+            cands = [
+                {"id": c.id[:8], "title": c.display_title, "status": c.status, "cwd": c.cwd}
+                for c in (candidates or [])[:12]
+            ]
+            print(json.dumps({
+                "ok": False,
+                "mode": mode_tag,
+                "query": want,
+                "code": code,
+                "matched_by": matched_by,
+                "detail": detail,
+                "candidates": cands,
+            }, ensure_ascii=False))
+            return int(code or 2)
+        out = {
+            "mode": mode_tag,
+            "query": want,
+            "matched_title": cand.display_title,
+            "matched_by": matched_by,
+            "target": cand.id,
+            "dry_run": bool(args.dry_run),
+        }
+        if body.strip():
+            d_code, info = adapter.deliver(
+                cand.id,
+                body,
+                peer_agent=args.peer_agent,
+                binding=args.binding or cand.id,
+                from_addr=eff_from_addr,
+                confirmed=True,
+                confirmed_by=(args.confirmed_by or ("reply_to" if reply_to_arg else "user")).strip(),
+                confirmed_basis=f"{mode_tag}:{args.basis}",
+                wait_for_reply=not args.no_wait,
+                dry_run=bool(args.dry_run),
+                reply_mode=reply_mode,
+            )
+            out["delivery"] = info
+            print(json.dumps(out, ensure_ascii=False))
+            return d_code
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
     try:
         groups = antigravity_groups(binding=args.binding)
         if not args.no_new:
@@ -246,6 +430,9 @@ def main(argv: list[str] | None = None) -> int:
         if not groups:
             print("没有候选，不出卡。", file=sys.stderr)
             return 3
+        if args.dry_run:
+            print(json.dumps({"ok": True, "mode": "card_dry_run", "groups": len(groups)}, ensure_ascii=False))
+            return 0
         selected = choose_from_groups(groups, args.timeout, title=args.title, asker=args.asker)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"无法完成选窗：{exc}", file=sys.stderr)
@@ -263,9 +450,6 @@ def main(argv: list[str] | None = None) -> int:
     out = {"choice": flat.index(selected), "option": selected["label"], "target": target}
     if target != selected["id"]:
         out["created"] = target
-    body = args.send_text or ""
-    if args.send_file:
-        body = Path(args.send_file).read_text(encoding="utf-8-sig")
     if body.strip():
         import antigravity_adapter
         adapter = antigravity_adapter.AntigravityAdapter()
@@ -274,11 +458,12 @@ def main(argv: list[str] | None = None) -> int:
             body,
             peer_agent=args.peer_agent,
             binding=args.binding or target,
-            from_addr=args.from_addr or None,
+            from_addr=eff_from_addr,
             confirmed=True,
             confirmed_by="card_pick",
             confirmed_basis=f"card_pick:{args.asker}:{selected['id'][:8]}",
             wait_for_reply=not args.no_wait,
+            reply_mode=reply_mode,
         )
         out["delivery"] = info
         print(json.dumps(out, ensure_ascii=False))

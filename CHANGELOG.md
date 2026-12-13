@@ -1,5 +1,19 @@
 # 变更记录
 
+## 1.0.4（2026-12-14）
+
+- **A. 全平台奉命直建新窗并投递（`--new` / `--new-window`，全程不弹选窗卡）**：
+  - `tools/reach_dsh.py`：新增 `--new` / `--new-window`（可选 `--cwd` / `--workspace-id` / `--agent-preset`）与 `--no-ask`；直接走 Harbor `/api/harbor/new-session` 建新会话 → `refresh_identity(force=True)` → 走原信封/回执链直投，Harbor 不可用时再降级提示或走卡片；`--dry-run` 仅预览不建窗。
+  - `tools/ask_card.py`：新增 `--new` / `--new-window`、`--target <UUID/别名/精确标题/唯一关键词>`、`--reply-to antigravity/antigravity/<convId>`、`--confirmed-by`、`--basis`、`--dry-run`，支持不弹卡片直接建新窗或精确回信/点名直投；`--new-workspace` 同时兼容本地路径与 `file:///` URI。
+  - `tools/send_codex.py` 与 `tools/browser_bridge_cli.py`：统一补齐 `--new-window` 别名，四端建新窗参数一致。
+  - `tools/collab_send.py` 与 `tools/local_mcp_bridge/tools.mjs`：补齐 `dsh --new` 与 `antigravity --new` 委托路由，修复 MCP `create_new=true` 对 `browser` 透传 `--allow-new`。
+- **B. 二元回传规范（消除「简单回信」歧义）＋ 跨平台回程地址自动推导**：
+  - `tools/msg_envelope.py`：新增 `infer_from_addr()`（按显式 > `KIT_FROM_ADDR` > `DSH_SESSION_ID` > `CODEX_THREAD_ID` > `ANTIGRAVITY_CONVERSATION_ID` 自动推导，绝不生成空会话的残缺 `harbor|local|`）；`reply_card()` / `append_reply_card()` / `for_delivery()` 新增 `reply_mode`（默认 `required` 明确写明 `回传：完成后回传原窗（勿仅在本窗汇报）`，并为 `antigravity` 输出可执行的一行 `ask_card -- --from-antigravity --reply-to ...` 命令；显式 `none` 写明 `回传：无需回信（仅在本窗处理或落盘，勿跨窗回发）` 且不附回传命令）。
+  - `tools/reach_dsh.py`、`tools/send_codex.py`、`tools/reach_gpt.py`、`tools/ask_card.py`、`tools/antigravity_adapter.py`、`tools/browser_bridge_cli.py`、`tools/collab_send.py` 与 `tools/local_mcp_bridge/tools.mjs` 全链接入 `--no-reply`（MCP 参数 `no_reply`）及自动回程地址推导；`reach_dsh.py` 自动补齐 R09 档位标签与标准回信卡。
+- **C. Antigravity 一行只读查看最近步正文（`--tail`）**：
+  - `tools/antigravity_direct.py`：新增 `--conv-id`、`--tail N`、`--max-chars`、`--json`，一行命令直接格式化输出 `[USER]` / `[PLANNER]` / `[ERROR]` 最近步正文，不再需要手写临时 Python 脚本读取。
+- **D. 回归测试补齐**：新增 `tests/test_direct_new_window_and_reply_policy.py`，覆盖 DSH/Antigravity 直建新窗、二元回信卡、回程地址自动推导、`antigravity_direct --tail` 与 `collab_send` 委托路由；同时包含此前本地 MCP 桥接 Google OAuth 沙箱与测试回调修复。
+
 ## 1.0.3（2026-12-13）
 
 - **A. `bin/mar.ps1` 原生 PowerShell 入口 ＋ 跨窗地址多分隔符兼容 ＋ 自动回信后缀卡**：

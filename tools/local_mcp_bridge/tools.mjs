@@ -1056,7 +1056,8 @@ export const TOOLS = [
         mode: { type: "string", enum: ["steer", "queue"], description: "投递模式（默认 steer，插入式）" },
         cwd: { type: "string", description: "target=codex 或 create_new=true 时指定工作目录（默认 <HUB_ROOT>）" },
         target_window: { type: "string", description: "可选：人类当轮点名的目标会话 ID / 窗口标识；传入即跳过弹卡片直投" },
-        create_new: { type: "boolean", description: "可选：true 表示人类当轮已授权新建对话并直投" },
+        create_new: { type: "boolean", description: "可选：true 表示人类当轮已授权新建对话并直投（支持 dsh / codex / antigravity / browser）" },
+        no_reply: { type: "boolean", description: "可选：true 表示无需跨窗回信（回信卡标「无需回信」且不附回传命令）；false/省略（默认）表示要求完成后跨窗回传原窗" },
         confirmed_basis: { type: "string", description: "可选：人类当轮点名或授权建窗的简短依据（写入官方回执审计字段）" },
         dry_run: { type: "boolean", description: "true 仅生成文件并演练目标解析，不真正发信" }
       },
@@ -1556,7 +1557,11 @@ export async function executeTool(tool, args = {}, cfg) {
       const agentName = cfg.agentName || "web_agent";
       const sendArgs = [COLLAB_SEND_PY, "--to", target, "--from-agent", agentName, "--file", msgFile, "--mode", mode];
       if (args.target_window) sendArgs.push("--target-id", String(args.target_window));
-      if (args.create_new) sendArgs.push("--new");
+      if (args.create_new) {
+        sendArgs.push("--new");
+        if (targetCheck.platform === "browser") sendArgs.push("--allow-new");
+      }
+      if (args.no_reply) sendArgs.push("--no-reply");
       if (args.cwd) sendArgs.push("--cwd", resolveSafePath(args.cwd, false, cfg));
       if (dryRun) sendArgs.push("--dry-run");
       const res = await runProcess(resolvePythonExe(), sendArgs, {

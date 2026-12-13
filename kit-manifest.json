@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "channel": "stable",
-  "releasedAt": "2026-12-13",
+  "releasedAt": "2026-12-14",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-1.0.3.zip",
-      "sha256": "080175a4edb3db8626359a627487d9a01769f796b27a6d163b9703ea290b6656",
-      "size": 636099
+      "name": "kit-1.0.4.zip",
+      "sha256": "14dc13f5f0757185124075176b838c85f8aa1ddf5a06dd02dbc0e4fe09e558a6",
+      "size": 635667
     }
   ],
   "plugins": [],
-  "notes": "v1.0.3: mar.ps1 & reply cards, web bridge MCP anti-omission & standalone app window guard, Codex exact window-title routing"
+  "notes": "v1.0.4: direct --new/--new-window across all platforms, binary reply-card policy (--no-reply), auto from_addr inference, and Antigravity --tail"
 }

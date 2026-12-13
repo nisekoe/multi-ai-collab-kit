@@ -283,7 +283,7 @@ def binding_verdict(
 
 
 def extract_body_fingerprint(wrapped_text: str, max_len: int = 0) -> str:
-    """跳过固定 ORIGIN 首行与信封〔〕头，提取真实正文指纹（修「69字头吃掉前40字」老坑）。"""
+    """跳过固定 ORIGIN 首行、信封〔〕头与末尾〔回信卡｜…〕脚标，提取真实正文指纹（修「69字头吃掉前40字」老坑）。"""
     lines = (wrapped_text or "").replace("\r\n", "\n").split("\n")
     idx = 0
     while idx < len(lines):
@@ -292,7 +292,14 @@ def extract_body_fingerprint(wrapped_text: str, max_len: int = 0) -> str:
             idx += 1
             continue
         break
-    core = " ".join(ln.strip() for ln in lines[idx:] if ln.strip())
+    end = len(lines)
+    while end > idx:
+        s = lines[end - 1].strip()
+        if not s or (s.startswith(msg_envelope.REPLY_CARD_MARK) and s.endswith("〕")):
+            end -= 1
+            continue
+        break
+    core = " ".join(ln.strip() for ln in lines[idx:end] if ln.strip())
     core_norm = normalize_text(core)
     return core_norm[:max_len] if max_len else core_norm  # 默认全长核心指纹（GPT复审#1：48字前缀在公共接棒头下碰撞）
 
@@ -1284,6 +1291,7 @@ class AntigravityAdapter:
         task: Optional[Dict[str, Any]] = None,
         auto_tier: bool = True,
         model: Optional[str] = None,
+        reply_mode: str = "required",
     ) -> Tuple[int, Dict[str, Any]]:
         """投递前二次 verify_target → 强制 ORIGIN 幂等＋clientMessageId → 投后 /steps?tail= 真核验。
         expected_host/role/cwd＝选中键完整地址（GPT桥复审#2）：在真正用于 POST 的这次快照上终验，dry-run 同闸。"""
@@ -1376,7 +1384,9 @@ class AntigravityAdapter:
                 return EXIT_TARGET_INVALID, {"ok": False, "code": EXIT_TARGET_INVALID, "stage": "final_reverify",
                                               "reason": "cwd_drift", "detail": "POST前快照工作区已漂移", "leg": self.LEG,
                                               "convId": conv_id, "at": _iso_stamp(self._now())}
-        sender = (from_addr if from_addr is not None else os.environ.get("KIT_FROM_ADDR", "")).strip()
+        sender = (from_addr if from_addr is not None else msg_envelope.infer_from_addr()).strip()
+        if sender:
+            sender = msg_envelope.normalize_addr(sender) or sender
         tier_filled = False
         body_text = text
         if auto_tier:
@@ -1384,7 +1394,8 @@ class AntigravityAdapter:
         try:
             wrapped = msg_envelope.for_delivery(body_text, from_addr=sender,
                                                 to_addr=msg_envelope.addr(self.LEG, cand.hostId, cand.id),
-                                                peer_agent=peer_agent)
+                                                peer_agent=peer_agent,
+                                                reply_mode=reply_mode)
         except ValueError as exc:
             return EXIT_TARGET_INVALID, {"ok": False, "stage": "envelope_check", "reason": "invalid_envelope",
                                          "detail": str(exc), "convId": cand.id, "leg": self.LEG}

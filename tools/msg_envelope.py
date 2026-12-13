@@ -65,8 +65,46 @@ def split_addr(value: str) -> dict:
     return {"leg": parts[0], "hostId": parts[1], "sessionId": parts[2]}
 
 
-def reply_card(from_addr: str, *, to_addr: str = "", sender_title: str = "") -> str:
-    """生成标准化回信后缀卡（紧凑单行），减少回信手编命令出错与新旧窗张冠李戴。"""
+def infer_from_addr(explicit: str = "", *, from_session: str = "") -> str:
+    """自动推导规范发件回程地址（显式 > KIT_FROM_ADDR > from_session > DSH/Codex/Antigravity 环境变量）。
+
+    绝不生成缺少会话号的残缺地址（如 harbor|local|）。
+    """
+    raw = (explicit or "").strip()
+    if raw:
+        return normalize_addr(raw) or raw
+    env_addr = (os.environ.get("KIT_FROM_ADDR") or "").strip()
+    if env_addr:
+        return normalize_addr(env_addr) or env_addr
+    sess = (from_session or "").strip()
+    if sess:
+        return addr("harbor", "local", sess)
+    dsh_sid = (os.environ.get("DSH_SESSION_ID") or "").strip()
+    if dsh_sid:
+        return addr("harbor", "local", dsh_sid)
+    codex_tid = (os.environ.get("CODEX_THREAD_ID") or "").strip()
+    if codex_tid:
+        return addr("codex", "local", codex_tid)
+    agy_cid = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if agy_cid:
+        return addr("antigravity", "antigravity", agy_cid)
+    return ""
+
+
+def reply_card(from_addr: str, *, to_addr: str = "", sender_title: str = "",
+               reply_mode: str = "required") -> str:
+    """生成标准化回信后缀卡（紧凑单行），二元明确回传口径（完成后跨窗回传 vs 无需回信），消除「简单回信」歧义。"""
+    mode = (reply_mode or "required").strip().lower()
+    if mode in ("none", "no_reply", "no-reply", "false"):
+        parts = ["回传：无需回信（仅在本窗处理或落盘，勿跨窗回发）"]
+        clean_title = " ".join(str(sender_title or "").split())[:48]
+        if clean_title:
+            parts.append(f"发件窗：{clean_title}")
+        safe_from = cli_safe_addr(from_addr)
+        if safe_from:
+            parts.append(f"来件：{safe_from}")
+        return "〔回信卡｜" + "｜".join(parts) + "〕"
+
     src = split_addr(from_addr)
     if not src:
         return ""
@@ -76,7 +114,7 @@ def reply_card(from_addr: str, *, to_addr: str = "", sender_title: str = "") -> 
     dst = split_addr(to_addr) if to_addr else {}
     dst_leg = dst.get("leg", "").lower()
     safe_from = cli_safe_addr(from_addr)
-    parts = []
+    parts = ["回传：完成后回传原窗（勿仅在本窗汇报）"]
     clean_title = " ".join(str(sender_title or "").split())[:48]
     if clean_title:
         parts.append(f"发件窗：{clean_title}")
@@ -101,18 +139,21 @@ def reply_card(from_addr: str, *, to_addr: str = "", sender_title: str = "") -> 
         )
         parts.append("防错：直投原会话号，禁猜最近窗")
     elif leg == "antigravity":
-        parts.append(f"直投：antigravity 目标 {sid}")
-        parts.append("防错：若用户改指新窗以点名为准")
+        parts.append(
+            f"命令：bin\\mar.ps1 run --agent <agent> ask_card -- --from-antigravity --reply-to {safe_from} --send-file <reply_file> --peer-agent <agent> --no-wait"
+        )
+        parts.append("防错：直投原对话号，若用户改指新窗以点名为准")
     return "〔回信卡｜" + "｜".join(parts) + "〕"
 
 
 def append_reply_card(text: str, *, from_addr: str, to_addr: str = "",
-                      sender_title: str = "", one_line: bool = False) -> str:
-    """幂等追加标准回信后缀卡；已有回信卡或无有效回程会话号时原样返回。"""
+                      sender_title: str = "", one_line: bool = False,
+                      reply_mode: str = "required") -> str:
+    """幂等追加标准回信后缀卡；已有回信卡时原样返回。"""
     body = (text or "").strip()
     if not body or REPLY_CARD_MARK in body:
         return body
-    card = reply_card(from_addr, to_addr=to_addr, sender_title=sender_title)
+    card = reply_card(from_addr, to_addr=to_addr, sender_title=sender_title, reply_mode=reply_mode)
     if not card:
         return body
     if one_line:
@@ -215,7 +256,8 @@ def parse(text: str) -> dict:
 
 def for_delivery(text: str, *, to_addr: str, peer_agent: str,
                  from_addr: str = "", task_id: str = "", msg_id: str = "",
-                 sender_title: str = "", with_reply_card: bool = True) -> str:
+                 sender_title: str = "", with_reply_card: bool = True,
+                 reply_mode: str = "required") -> str:
     """保留已有合法信封字段，并复验目标。补齐的地址与回信后缀卡随正文进入会话。"""
     header = parse(text)
     norm_to = normalize_addr(to_addr)
@@ -241,8 +283,10 @@ def for_delivery(text: str, *, to_addr: str, peer_agent: str,
                        msg_id=msg_id or header.get("msgId", ""), peer_agent=peer_agent,
                        from_addr=sender, to_addr=norm_to)
     body = "\n".join(lines).lstrip("\n")
-    if with_reply_card and sender:
-        body = append_reply_card(body, from_addr=sender, to_addr=norm_to, sender_title=sender_title)
+    is_no_reply = (reply_mode or "required").strip().lower() in ("none", "no_reply", "no-reply", "false")
+    if with_reply_card and (sender or is_no_reply):
+        body = append_reply_card(body, from_addr=sender, to_addr=norm_to,
+                                 sender_title=sender_title, reply_mode=reply_mode)
     return wrap(body, env)
 
 
