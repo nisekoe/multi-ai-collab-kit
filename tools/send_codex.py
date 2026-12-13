@@ -57,6 +57,44 @@ def _clean_cwd_display(cwd: str) -> str:
     return clean
 
 
+def _norm_window_title(value: str) -> str:
+    text = str(value or "").strip().lower()
+    for ch in "【】[]（）()<>《》“”\"'":
+        text = text.replace(ch, " ")
+    return " ".join(text.split())
+
+
+def _resolve_window_title(snapshot, query: str) -> tuple[str, list[dict]]:
+    """按窗口标题/别名关键词唯一解析本机 Codex 窗口，0 命中或多窗重名均拒绝猜测。"""
+    q_norm = _norm_window_title(query)
+    if not q_norm:
+        return "", []
+    eligible: list[dict] = []
+    for key, row in snapshot.threads.items():
+        if codex.verify_target(snapshot, key, workspace_allowed=codex.default_workspace_allowed).reason:
+            continue
+        alias = str(snapshot.bindings.get(key, {}).get("alias") or "").strip()
+        title = str(row.get("title") or "").strip()
+        name = str(row.get("name") or "").strip()
+        display = alias or title or name or "无标题"
+        norms = [_norm_window_title(v) for v in (alias, title, name) if v]
+        eligible.append({
+            "id": key[2],
+            "label": _short_text(display, 48),
+            "cwd": _clean_cwd_display(row.get("cwd") or ""),
+            "norms": norms,
+        })
+    exact = [item for item in eligible if any(n == q_norm for n in item["norms"])]
+    if len(exact) == 1:
+        return exact[0]["id"], exact
+    if len(exact) > 1:
+        return "", exact
+    sub = [item for item in eligible if any(q_norm in n for n in item["norms"])]
+    if len(sub) == 1:
+        return sub[0]["id"], sub
+    return "", sub
+
+
 def _candidate_options(snapshot):
     options = []
     for key, row in snapshot.threads.items():
@@ -192,12 +230,13 @@ def _resolve_from_addr(args) -> str:
 def _parse_args(argv):
     parser = argparse.ArgumentParser(description="选择目标并投递到 Codex")
     parser.add_argument("--thread", default="")
+    parser.add_argument("--window-title", default="", help="按窗口标题/关键词唯一匹配本机 Codex 窗口（需配合 --confirmed，0 命中或多窗重名一律拒投）")
     parser.add_argument("--task", default="", help="保存或复用此任务已确认的窗口")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--ask", action="store_true", help="用宿主分组卡片选已有会话，或在 Codex 前台打开待确认草稿")
     selection.add_argument("--new", action="store_true", help="直接在指定目录新建 Codex 窗口并发送")
-    selection.add_argument("--reply-to", default="", help="来件里的发件地址 codex|local|会话号")
-    selection.add_argument("--confirmed", action="store_true", help="用户已点名 --thread 对应的窗口")
+    selection.add_argument("--reply-to", default="", help="来件里的发件地址 codex|local|会话号（也兼容 codex/local/会话号）")
+    selection.add_argument("--confirmed", action="store_true", help="用户已点名 --thread 或 --window-title 对应的窗口")
     parser.add_argument("--new-cwd", default="", help="无项目分类或 --new 新建窗口时的工作目录（默认当前目录）")
     parser.add_argument("--card-timeout", type=float, default=300, help="等待选窗的秒数")
     body = parser.add_mutually_exclusive_group(required=True)
@@ -300,8 +339,11 @@ def main(argv=None) -> int:
         return code
 
     try:
+        window_title = str(args.window_title or "").strip()
         if args.thread:
             thread_id = _thread_id(args.thread)
+        if thread_id and window_title:
+            raise ValueError("--thread 与 --window-title 互斥，请只传其一")
         if args.reply_to:
             route = msg_envelope.split_addr(args.reply_to)
             if route.get("leg") != "codex" or route.get("hostId") != reach_gpt.LOCAL_HOST_ID:
@@ -309,13 +351,17 @@ def main(argv=None) -> int:
             returned = _thread_id(route.get("sessionId", ""))
             if thread_id and thread_id != returned:
                 raise ValueError("--thread 与回程地址指向不同窗口")
+            if window_title:
+                raise ValueError("--reply-to 不能与 --window-title 同时使用")
             thread_id = returned
-        elif args.confirmed and not thread_id:
-            raise ValueError("--confirmed 需要 --thread")
-        elif args.ask and thread_id:
+        elif args.confirmed and not (thread_id or window_title):
+            raise ValueError("--confirmed 需要 --thread 或 --window-title")
+        elif window_title and not args.confirmed:
+            raise ValueError("--window-title 必须配合 --confirmed 使用（仅限用户明确点名目标窗口）")
+        elif args.ask and (thread_id or window_title):
             raise ValueError("使用 --ask 时由卡片选择目标")
-        elif args.new and thread_id:
-            raise ValueError("使用 --new 时不能同时指定 --thread")
+        elif args.new and (thread_id or window_title):
+            raise ValueError("使用 --new 时不能同时指定 --thread 或 --window-title")
         elif not (args.ask or args.new or args.confirmed or args.task):
             return reject("selection_required", "请选择 --ask、--new、--reply-to、--task，或由用户点名后加 --confirmed。")
     except ValueError as exc:
@@ -335,6 +381,21 @@ def main(argv=None) -> int:
             snapshot = None
         else:
             snapshot = reach_gpt.read_snapshot(args.registry)
+            if window_title:
+                resolved_tid, matched_rows = _resolve_window_title(snapshot, window_title)
+                if not resolved_tid:
+                    if not matched_rows:
+                        cands = "、".join(o["label"] for o in _candidate_options(snapshot)[:8]) or "无"
+                        return reject(
+                            "window_title_not_found",
+                            f"未找到标题匹配「{window_title}」的本机 Codex 窗口，拒绝盲投或回退旧窗。当前可选：{cands}",
+                        )
+                    cands = "；".join(f"{m['label']}({m['id'][:8]})" for m in matched_rows[:8])
+                    return reject(
+                        "window_title_ambiguous",
+                        f"标题「{window_title}」命中 {len(matched_rows)} 个 Codex 窗口，拒绝盲投，请指定更精确标题或改用 --ask。候选：{cands}",
+                    )
+                thread_id = _thread_id(resolved_tid)
             if args.ask:
                 if args.dry_run:
                     return reject("dry_run", "试跑不弹卡、不打开 Codex、不投递。", 0, known=False)

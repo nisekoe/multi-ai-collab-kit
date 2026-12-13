@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "channel": "stable",
-  "releasedAt": "2026-12-12",
+  "releasedAt": "2026-12-13",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-1.0.2.zip",
-      "sha256": "c7232ba35d2f4cecc6e4890b50f2feb5cc6afa809e0908a01c4299d0fffdea4d",
-      "size": 613768
+      "name": "kit-1.0.3.zip",
+      "sha256": "080175a4edb3db8626359a627487d9a01769f796b27a6d163b9703ea290b6656",
+      "size": 636099
     }
   ],
   "plugins": [],
-  "notes": "浏览器桥接防误建新对话双层护栏、永久对话链接库与后台非打扰按需/批量 1:1 留档"
+  "notes": "v1.0.3: mar.ps1 & reply cards, web bridge MCP anti-omission & standalone app window guard, Codex exact window-title routing"
 }

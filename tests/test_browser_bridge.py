@@ -955,6 +955,90 @@ async function runCase(mode) {
             self.assertEqual(p_dr.returncode, 0, f"{extra}: {p_dr.stdout} {p_dr.stderr}")
             self.assertTrue(json.loads(p_dr.stdout).get("dry_run"))
 
+    def test_followup_mcp_enforcement_reply_card_and_ack_mcp_selected(self):
+        auth = {"X-Bridge-Token": "test-secret-token"}
+        cli = str(REPO / "tools" / "browser_bridge_cli.py")
+
+        # 1. 服务端 require_mcp=true 且无 mention 配置也无 @ 前缀时，必须 400 拦截
+        c_bad, _, r_bad = self._req(
+            "POST",
+            "/enqueue",
+            {
+                "conversation_url": "https://gemini.google.com/app/follow001",
+                "text": "plain without mention",
+                "require_mcp": True,
+            },
+            headers=auth,
+        )
+        self.assertEqual(c_bad, 400)
+        self.assertEqual(r_bad.get("error"), "mcp_mention_config_required")
+
+        # 2. CLI 续聊配置 mention-prefix 时自动去重补单次前缀 + require_mcp=True + 回信卡
+        p_f = subprocess.run(
+            [
+                sys.executable, cli, "--base-url", "http://127.0.0.1:1", "--dry-run",
+                "--url", "https://gemini.google.com/app/follow001",
+                "--mention-prefix", "@Local Hub Mcp",
+                "--mention-query", "hub",
+                "--mention-match", "Local Hub Mcp",
+                "--from-addr", "codex/local/thread-77",
+                "--from-title", "Review Window",
+                "--text", "@Local Hub Mcp @Local Hub Mcp 续聊内容",
+            ],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(p_f.returncode, 0, p_f.stderr + p_f.stdout)
+        payload_f = json.loads(p_f.stdout)["payload"]
+        self.assertTrue(payload_f["require_mcp"])
+        self.assertEqual(payload_f["text"].count("@Local Hub Mcp"), 1)
+        self.assertIn("〔回信卡｜", payload_f["text"])
+        self.assertIn("codex/local/thread-77", payload_f["text"])
+
+        # 3. 显式 --no-mcp 关闭强制芯片
+        p_no = subprocess.run(
+            [
+                sys.executable, cli, "--base-url", "http://127.0.0.1:1", "--dry-run",
+                "--url", "https://gemini.google.com/app/follow001",
+                "--mention-prefix", "@Local Hub Mcp",
+                "--no-mcp",
+                "--text", "普通续聊",
+            ],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(p_no.returncode, 0, p_no.stderr + p_no.stdout)
+        self.assertFalse(json.loads(p_no.stdout)["payload"]["require_mcp"])
+
+        # 4. /ack 记录 mcp_selected 状态
+        c_enq, _, r_enq = self._req(
+            "POST",
+            "/enqueue",
+            {
+                "conversation_url": "https://gemini.google.com/app/follow001",
+                "text": "@Local Hub Mcp hello",
+                "require_mcp": True,
+                "mention_match": "Local Hub Mcp",
+            },
+            headers=auth,
+        )
+        self.assertEqual(c_enq, 200)
+        mid = r_enq["msg_id"]
+        self._req("GET", "/poll?ver=1.0.3", headers=auth)
+        c_ack, _, _ = self._req(
+            "POST",
+            "/ack",
+            {
+                "msg_id": mid,
+                "ok": True,
+                "detail": "ok",
+                "current_url": "https://gemini.google.com/app/follow001",
+                "data": {"mcp_selected": True},
+            },
+            headers=auth,
+        )
+        self.assertEqual(c_ack, 200)
+        _, _, r_st = self._req("GET", f"/status?msg_id={mid}", headers=auth)
+        self.assertTrue(r_st["message"].get("mcp_selected"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

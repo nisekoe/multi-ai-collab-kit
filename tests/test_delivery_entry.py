@@ -339,6 +339,33 @@ class DeliveryEntryTest(unittest.TestCase):
             self.assertEqual(reach_gpt.main(["--thread", FIRST, "--text", "direct"]), 4)
         self.transport.assert_not_called()
 
+    def test_slash_reply_to_and_window_title_routing(self):
+        # 1. 斜杠分隔 --reply-to 与 --from-addr 兼容（避开 cmd.exe 管道拆分）
+        code_s, out_s = self.invoke("--reply-to", f"codex/local/{FIRST}", "--dry-run")
+        self.assertEqual(code_s, 0, out_s)
+        self.assertIn(f"codex|local|{FIRST}", out_s)
+
+        # 2. --window-title 必须配合 --confirmed
+        code_nc, out_nc = self.invoke("--window-title", "Beta", "--dry-run")
+        self.assertEqual(code_nc, 2, out_nc)
+        self.assertIn("--confirmed", out_nc)
+
+        # 3. 唯一标题匹配命中目标窗口
+        code_ok, out_ok = self.invoke("--window-title", "Beta", "--confirmed", "--dry-run")
+        self.assertEqual(code_ok, 0, out_ok)
+        self.assertIn(f"codex|local|{SECOND}", out_ok)
+
+        # 4. 0 命中拒绝盲投
+        code_miss, out_miss = self.invoke("--window-title", "DoesNotExistXYZ", "--confirmed", "--dry-run")
+        self.assertEqual(code_miss, 4, out_miss)
+        self.assertEqual(json.loads(self.result.read_text(encoding="utf-8"))["reason"], "window_title_not_found")
+
+        # 5. 多窗重名拒绝盲投
+        self.make_thread(THIRD, "Beta Two")
+        code_dup, out_dup = self.invoke("--window-title", "Be", "--confirmed", "--dry-run")
+        self.assertEqual(code_dup, 4, out_dup)
+        self.assertEqual(json.loads(self.result.read_text(encoding="utf-8"))["reason"], "window_title_ambiguous")
+
 
 class AntigravityReceiptTest(unittest.TestCase):
     def test_binding_matches_dry_run_and_send_with_return_address(self):

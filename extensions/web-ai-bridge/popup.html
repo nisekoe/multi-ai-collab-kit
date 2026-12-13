@@ -38,14 +38,23 @@
     <input id="bridgeToken" type="password" placeholder="必填，防跨页未授权访问" />
   </div>
   <div class="row">
+    <label for="manualMcpQuery">人工续聊防漏 · MCP 触发词（可选，如 hub）：</label>
+    <input id="manualMcpQuery" type="text" placeholder="留空则不启用人工续聊自动补挂" />
+  </div>
+  <div class="row">
+    <label for="manualMcpMatch">人工续聊防漏 · MCP 芯片匹配名（如 Local Hub Mcp）：</label>
+    <input id="manualMcpMatch" type="text" placeholder="与 Gemini @ 菜单里显示的 MCP 名一致" />
+  </div>
+  <div class="row">
     <button id="saveBtn">保存配置</button>
     <button id="toggleBtn" class="secondary">暂停投递轮询</button>
     <button id="toggleMirrorBtn" class="green">暂停 1:1 留档</button>
+    <button id="toggleGuardBtn" class="green">人工续聊防漏:开</button>
     <button id="syncNowBtn" class="green">立即同步当前页</button>
   </div>
   <div class="row status" id="statusBox">加载中...</div>
   <div class="row status" id="mirrorBox">1:1 留档待命...</div>
-  <div class="hint">安全边界：扩展仅负责受控投递与 1:1 留档遥测，工具授权保持人工确认；如页面挂着授权卡，状态会实时同步到 live_state.json 便于排查。</div>
+  <div class="hint">安全边界：扩展仅负责受控投递、可选 MCP 芯片防漏补挂（Alt+Enter 单次跳过）与 1:1 留档遥测，工具授权保持人工确认；如页面挂着授权卡，状态会实时同步到 live_state.json 便于排查。</div>
   <script src="popup.js"></script>
 </body>
 </html>

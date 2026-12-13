@@ -291,6 +291,23 @@ def build_send_payload(args, cfg: dict) -> tuple[int, dict]:
     if args.origin:
         raw_text = OE.wrap(raw_text, OE.new_envelope(task_id=args.task_id, peer_agent=args.origin))
 
+    from_addr = str(getattr(args, "from_addr", "") or "").strip()
+    from_title = str(getattr(args, "from_title", "") or "").strip()
+    if from_addr:
+        try:
+            import msg_envelope as ME  # local sibling
+            norm_from = ME.normalize_addr(from_addr)
+            if norm_from:
+                raw_text = ME.append_reply_card(
+                    raw_text,
+                    from_addr=norm_from,
+                    to_addr="cloud|web_ai|mcp",
+                    sender_title=from_title,
+                    one_line=True,
+                )
+        except Exception:
+            pass
+
     keep_lines = bool(getattr(args, "keep_lines", False))
     if not keep_lines:
         # 仅压缩正文多行，保留首行 ORIGIN 名牌与 〔...〕 信封结构；扩展插入 Quill 时逐行安全写入防丢行。
@@ -301,13 +318,20 @@ def build_send_payload(args, cfg: dict) -> tuple[int, dict]:
     mention_match = str(args.mention_match or cfg.get("default_mention_match") or "").strip()
 
     text = raw_text
-    if args.new and (not args.no_mcp) and mention_prefix:
-        if not text.lower().startswith(mention_prefix.lower()):
-            sep = "\n" if OE.parse(text) else " "
-            text = f"{mention_prefix}{sep}{text}"
+    if mention_prefix:
+        # 先剥除重复的开头 @前缀，防止多次包装叠加
+        dup_pat = re.compile(r"^(?:\s*" + re.escape(mention_prefix) + r"[\s:：,-]*)+", re.IGNORECASE)
+        stripped = dup_pat.sub("", text).lstrip()
+        if (not args.no_mcp) and stripped:
+            sep = "\n" if OE.parse(stripped) else " "
+            text = f"{mention_prefix}{sep}{stripped}"
+        elif not args.no_mcp:
+            text = mention_prefix
+        else:
+            text = stripped or text
 
     has_mention_cfg = bool(mention_query or mention_match or mention_prefix)
-    require_mcp = bool(args.require_mcp or (args.new and (not args.no_mcp) and has_mention_cfg and (not args.allow_plain_mcp)))
+    require_mcp = bool(args.require_mcp or ((not args.no_mcp) and has_mention_cfg and (not args.allow_plain_mcp)))
 
     payload: dict = {
         "action": "send",
@@ -319,6 +343,7 @@ def build_send_payload(args, cfg: dict) -> tuple[int, dict]:
         "sender": args.sender or args.origin or "cli",
         "task_id": args.task_id,
         "title": str(getattr(args, "_resolved_title", "") or "").strip(),
+        "from_addr": from_addr,
         "require_mcp": require_mcp,
     }
     if args.mode:
@@ -346,12 +371,14 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-new", action="store_true", help="显式确认允许新建对话（仅用户明确要求新建时使用）")
     ap.add_argument("--confirmed-by", default="", help="显式新建确认人，等价于 --allow-new")
     ap.add_argument("--no-ask", action="store_true", help="非交互模式（找不到目标立即停下，不猜不新建）")
-    ap.add_argument("--no-mcp", action="store_true", help="配合 --new 时不自动挂载 MCP 芯片")
+    ap.add_argument("--no-mcp", action="store_true", help="显式不自动挂载 MCP 芯片（新建与续聊均适用）")
     ap.add_argument("--require-mcp", action="store_true", help="强制要求成功选中 MCP 芯片，否则拒发")
     ap.add_argument("--allow-plain-mcp", action="store_true", help="未命中芯片下拉时允许降级纯文本发送")
-    ap.add_argument("--mention-prefix", default="", help="新建对话时自动补的 @ 触发前缀（如 '@My Hub Mcp'）")
+    ap.add_argument("--mention-prefix", default="", help="发送时自动补的 @ 触发前缀（如 '@My Hub Mcp'，新建与续聊均生效）")
     ap.add_argument("--mention-query", default="", help="触发 @ 下拉后逐字输入的过滤关键词（如 'hub'）")
     ap.add_argument("--mention-match", default="", help="匹配下拉项与已挂芯片的关键词（如 'My Hub Mcp'）")
+    ap.add_argument("--from-addr", default="", help="发件方回程地址（leg/host/session 或 leg|host|session），自动附带标准回信卡")
+    ap.add_argument("--from-title", default="", help="发件窗口可读标题（写入回信卡，防回错旧窗）")
     ap.add_argument("--url", default="", help="精确目标对话 URL")
     ap.add_argument("--title", default="", help="按对话标题模糊查找唯一对话（不带正文则只查不发；唯一命中可续投或留档）")
     ap.add_argument("--text", default="", help="消息正文")

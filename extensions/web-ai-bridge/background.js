@@ -89,18 +89,118 @@ async function waitForTabComplete(tabId, timeoutMs = 20000, expectNav = false) {
   return await chrome.tabs.get(tabId);
 }
 
+const boundConvsCache = { ids: [], fetchedAt: 0 };
+
+async function getBoundBridgeConvIds(force = false) {
+  const now = Date.now();
+  if (!force && now - boundConvsCache.fetchedAt < 10000) {
+    return boundConvsCache.ids;
+  }
+  try {
+    const { base, token } = await getBridgeConfig();
+    const resp = await fetch(`${base}/sessions`, {
+      cache: "no-store",
+      headers: buildAuthHeaders(token),
+    });
+    if (!resp.ok) return boundConvsCache.ids;
+    const data = await resp.json();
+    const ids = new Set();
+    const tasks = (data && data.tasks) || {};
+    for (const key of Object.keys(tasks)) {
+      const rec = tasks[key];
+      const cid = extractConvId(rec && rec.conversation_url);
+      if (cid) ids.add(cid);
+    }
+    for (const rec of (data && data.recent) || []) {
+      const cid = extractConvId(rec && rec.conversation_url);
+      if (cid) ids.add(cid);
+    }
+    boundConvsCache.ids = Array.from(ids);
+    boundConvsCache.fetchedAt = now;
+  } catch (_) {}
+  return boundConvsCache.ids;
+}
+
+async function getWindowTypeMap() {
+  const map = new Map();
+  try {
+    const wins = await chrome.windows.getAll();
+    for (const w of wins) {
+      map.set(w.id, w.type || "normal");
+    }
+  } catch (_) {}
+  return map;
+}
+
+async function probeTabBusyState(tab) {
+  if (!tab || !tab.id) return { isStreaming: false, hasDraft: false };
+  try {
+    const meta = await sendToTab(tab.id, { type: "GET_PAGE_META" });
+    if (meta && meta.ok && meta.data) {
+      return {
+        isStreaming: Boolean(meta.data.is_streaming),
+        hasDraft: Boolean(String(meta.data.input_draft || "").trim()),
+      };
+    }
+  } catch (_) {}
+  return { isStreaming: false, hasDraft: false };
+}
+
+async function openUrlInSafeWindow(url, normalWindowId = null, focused = false) {
+  if (normalWindowId !== null && normalWindowId !== undefined) {
+    const created = await chrome.tabs.create({ windowId: normalWindowId, url, active: true });
+    return await waitForTabComplete(created.id, 20000, true);
+  }
+  // 只有独立应用窗（PWA/app window）打开时，不抢切用户的独立窗，改开后台普通窗承载其他会话
+  const win = await chrome.windows.create({ url, type: "normal", focused: Boolean(focused) });
+  const tab = win && Array.isArray(win.tabs) && win.tabs[0] ? win.tabs[0] : null;
+  if (!tab || !tab.id) return null;
+  return await waitForTabComplete(tab.id, 20000, true);
+}
+
 async function findOrOpenTargetTab(targetUrl, isNewChat = false) {
   const geminiTabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+  const winTypes = await getWindowTypeMap();
+  const normalTabs = geminiTabs.filter((t) => (winTypes.get(t.windowId) || "normal") === "normal");
+  const appTabs = geminiTabs.filter((t) => (winTypes.get(t.windowId) || "normal") !== "normal");
+  let normalWindowId = normalTabs.length ? normalTabs[0].windowId : null;
+  if (normalWindowId === null) {
+    for (const [wid, wtype] of winTypes.entries()) {
+      if (wtype === "normal") {
+        normalWindowId = wid;
+        break;
+      }
+    }
+  }
 
   if (isNewChat) {
     const dest = targetUrl || NEW_CHAT_URL;
-    if (geminiTabs.length > 0) {
-      const reuse = geminiTabs.find((t) => t.active) || geminiTabs[0];
-      await chrome.tabs.update(reuse.id, { url: dest, active: true });
-      return await waitForTabComplete(reuse.id, 20000, true);
+    // 1) 优先复用普通浏览器窗里的空闲标签（不打断正在流式生成或有未发草稿的页）
+    for (const t of normalTabs) {
+      const st = await probeTabBusyState(t);
+      if (!st.isStreaming && !st.hasDraft) {
+        if (!extractConvId(t.url)) {
+          await chrome.tabs.update(t.id, { active: true });
+          return t;
+        }
+        await chrome.tabs.update(t.id, { url: dest, active: true });
+        return await waitForTabComplete(t.id, 20000, true);
+      }
     }
-    const created = await chrome.tabs.create({ url: dest, active: true });
-    return await waitForTabComplete(created.id, 20000, true);
+    // 2) 若无普通窗、只有独立应用窗，且独立窗当前停在空白 /app 首页且无草稿，才温和复用
+    if (normalWindowId === null) {
+      for (const t of appTabs) {
+        if (!extractConvId(t.url)) {
+          const st = await probeTabBusyState(t);
+          if (!st.isStreaming && !st.hasDraft) {
+            await chrome.tabs.update(t.id, { active: true });
+            return t;
+          }
+        }
+      }
+    }
+    // 3) 否则绝不抢切独立应用窗里正在聊的对话，改在普通窗新开标签或后台新窗
+    return await openUrlInSafeWindow(dest, normalWindowId, false);
   }
 
   const targetId = extractConvId(targetUrl);
@@ -114,13 +214,25 @@ async function findOrOpenTargetTab(targetUrl, isNewChat = false) {
   }
 
   if (targetUrl) {
-    if (geminiTabs.length > 0) {
-      const reuse = geminiTabs[0];
-      await chrome.tabs.update(reuse.id, { url: targetUrl, active: true });
-      return await waitForTabComplete(reuse.id, 20000, true);
+    for (const t of normalTabs) {
+      const st = await probeTabBusyState(t);
+      if (!st.isStreaming && !st.hasDraft) {
+        await chrome.tabs.update(t.id, { url: targetUrl, active: true });
+        return await waitForTabComplete(t.id, 20000, true);
+      }
     }
-    const created = await chrome.tabs.create({ url: targetUrl, active: true });
-    return await waitForTabComplete(created.id, 20000, true);
+    if (normalWindowId === null) {
+      for (const t of appTabs) {
+        if (!extractConvId(t.url)) {
+          const st = await probeTabBusyState(t);
+          if (!st.isStreaming && !st.hasDraft) {
+            await chrome.tabs.update(t.id, { url: targetUrl, active: true });
+            return await waitForTabComplete(t.id, 20000, true);
+          }
+        }
+      }
+    }
+    return await openUrlInSafeWindow(targetUrl, normalWindowId, false);
   }
 
   const activeTab = geminiTabs.find((t) => t.active) || geminiTabs[0];
@@ -378,7 +490,7 @@ async function pollOnce() {
         }
       } catch (_) {}
     }
-    const extraOut = { ...((res && res.debug) || {}) };
+    const extraOut = { ...((res && res.debug) || {}), mcp_selected: Boolean(res && res.mcpSelected) };
     if (finalTitle) extraOut.title = finalTitle;
     await ackMessage(base, token, msg.msg_id, ok, detail, retry, finalUrl, extraOut);
     await chrome.storage.local.set({
@@ -427,6 +539,12 @@ async function pushCatalogToLocal(payload) {
 }
 
 chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
+  if (req && req.type === "GET_BOUND_BRIDGE_CONVS") {
+    getBoundBridgeConvIds(Boolean(req.force))
+      .then((ids) => sendResponse({ ok: true, ids }))
+      .catch(() => sendResponse({ ok: false, ids: [] }));
+    return true;
+  }
   if (req && req.type === "PUSH_WEB_AI_CATALOG") {
     pushCatalogToLocal(req.payload)
       .then((res) => sendResponse(res))

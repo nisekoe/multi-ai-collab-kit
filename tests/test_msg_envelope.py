@@ -48,6 +48,21 @@ if __name__ == "__main__":
     ck("parse taskId", p2.get("taskId"), "T1")
     ck("parse peerAgent gpt", p2.get("peerAgent"), "gpt")
 
+    print("=== 五、地址多分隔符兼容与回信卡幂等（v1.0.3）===")
+    ck("normalize slash", me.normalize_addr("codex/local/abc-1"), "codex|local|abc-1")
+    ck("normalize colon", me.normalize_addr("harbor:local:sess-2"), "harbor|local|sess-2")
+    ck("reject path", me.normalize_addr("C:/foo/bar/baz"), "")
+    ck("cli_safe_addr", me.cli_safe_addr("codex|local|abc-1"), "codex/local/abc-1")
+    card = me.reply_card("codex/local/abc-1", to_addr="harbor|local|s1", sender_title="Demo Window")
+    ck("reply_card has mark", card.startswith("〔回信卡｜"), True)
+    ck("reply_card safe slash", "codex/local/abc-1" in card, True)
+    ck("reply_card title", "发件窗：Demo Window" in card, True)
+    d1 = me.for_delivery("[判断] 报告", to_addr="harbor/local/s1", peer_agent="planner", from_addr="codex/local/abc-1")
+    ck("for_delivery slash norm", me.parse(d1).get("from"), "codex|local|abc-1")
+    ck("for_delivery reply card once", d1.count("〔回信卡｜"), 1)
+    d2 = me.append_reply_card(d1, from_addr="codex/local/abc-1", to_addr="harbor|local|s1")
+    ck("append_reply_card idempotent", d2.count("〔回信卡｜"), 1)
+
     print()
     if fails:
         print("FAILED %d: %s" % (len(fails), fails)); raise SystemExit(1)

@@ -1,5 +1,18 @@
 # 变更记录
 
+## 1.0.3（2026-12-13）
+
+- **A. `bin/mar.ps1` 原生 PowerShell 入口 ＋ 跨窗地址多分隔符兼容 ＋ 自动回信后缀卡**：
+  - 新增 `bin/mar.ps1`（UTF-8 BOM），通过 `@args` 原生透传参数，彻底规避 Windows 下经 `cmd.exe` 调用 `mar.cmd` 时 `leg|host|session` 中竖线 `|` 被当管道切碎的问题。
+  - `tools/msg_envelope.py` 新增 `normalize_addr()`、`cli_safe_addr()`、`reply_card()`、`append_reply_card()`：`split_addr()` 与 `for_delivery()` 统一兼容 `leg|host|session`、`leg/host/session` 与 `leg:host:session`；投递时自动幂等追加单行 `〔回信卡｜...〕`（带命令行安全斜杠地址与发件窗口名提示），`tools/reach_gpt.py` 新建窗口正文同步接入。
+- **B. 网页 AI 桥接扩展 MCP 续聊防漏 ＋ Chrome 独立应用窗保护（`extensions/web-ai-bridge/` `1.0.3`）**：
+  - `tools/browser_bridge_cli.py` 与 `tools/browser_bridge_server.py`：自动补 `@MCP` 前缀（先去重防叠加）与 `require_mcp=true` 校验覆盖新建与续聊全流程（显式 `--no-mcp` / `--allow-plain-mcp` 可关闭），新增 `--from-addr` / `--from-title` 自动附带回信卡；服务端拦截无前缀且无匹配配置的 `require_mcp=true`（`mcp_mention_config_required`），`/ack` 持久化记录 `mcp_selected`。
+  - `extensions/web-ai-bridge/background.js`：新增窗口类型识别与空闲态探活，新建对话或切换目标会话时绝不抢占用户正在使用的 Chrome 独立应用窗（PWA/App window），优先复用普通浏览器窗空闲标签或另开后台普通窗；新增 `GET_BOUND_BRIDGE_CONVS`（带令牌鉴权）。
+  - `extensions/web-ai-bridge/content.js`、`popup.html`、`popup.js`：严格核验 Gemini `data-at-mention-chip="true"` 真实芯片 DOM；新增可选配置的**人工续聊 MCP 芯片防漏守卫**（在弹窗配置触发词与匹配名后生效，支持 `Enter` / `Ctrl+Enter` 自动补挂芯片发送、`Alt+Enter` 单次跳过、失败完整保留草稿并允许 8 秒内再按一次纯文本发送、跨扩展热重载代际令牌自动清理残留悬浮胶囊）；保持工具授权人工确认安全边界不变。
+- **C. Codex 按窗口标题精确唯一匹配（`tools/send_codex.py`）**：
+  - 新增 `--window-title <标题> --confirmed`（与 `--thread` / `--reply-to` / `--ask` / `--new` 互斥），优先完全匹配、其次子串唯一匹配；0 命中（`window_title_not_found`）或多窗重名（`window_title_ambiguous`）一律拒投并列候选，绝不静默回退旧窗口 UUID。
+- **离线单元测试补齐**：`tests/test_msg_envelope.py`、`tests/test_delivery_entry.py`、`tests/test_browser_bridge.py` 新增多分隔符地址、回信卡幂等、Codex 窗口名路由、续聊 MCP 防漏校验与 `mcp_selected` 回执回归用例。
+
 ## 1.0.2（2026-12-12）
 
 - **浏览器桥接：防误建新对话双层护栏 ＋ 永久对话链接库 ＋ 后台非打扰按需/批量留档**：

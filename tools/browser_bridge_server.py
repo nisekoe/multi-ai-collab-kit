@@ -615,6 +615,13 @@ class BridgeStore:
         mention_query = str(payload.get("mention_query") if "mention_query" in payload else def_mquery).strip()
         mention_match = str(payload.get("mention_match") if "mention_match" in payload else def_mmatch).strip()
 
+        if action == "send" and require_mcp and not (mention_query or mention_match) and not text.lstrip().startswith("@"):
+            return 400, {
+                "ok": False,
+                "error": "mcp_mention_config_required",
+                "detail": "require_mcp=true 时必须配置 mention_query/mention_match 或以 @MCP 前缀开头，防止静默退化成普通文本发送",
+            }
+
         ts = int(time.time() * 1000)
         msg_id = f"{ts}_{uuid.uuid4().hex[:8]}"
         record = {
@@ -696,6 +703,10 @@ class BridgeStore:
         data["detail"] = detail
         if "data" in payload and payload["data"] is not None:
             data["result_data"] = payload["data"]
+        if "mcp_selected" in payload:
+            data["mcp_selected"] = bool(payload.get("mcp_selected"))
+        elif isinstance(data.get("result_data"), dict) and "mcp_selected" in data["result_data"]:
+            data["mcp_selected"] = bool(data["result_data"]["mcp_selected"])
         cur_url = str(payload.get("current_url") or "")
         data["current_url"] = cur_url
         data["finished_at"] = now_iso()

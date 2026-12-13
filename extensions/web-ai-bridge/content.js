@@ -1,6 +1,34 @@
 (function () {
-  if (window.__multiAiWebBridgeLoaded) return;
+  if (typeof window.__multiAiWebBridgeCleanup === "function") {
+    try {
+      window.__multiAiWebBridgeCleanup();
+    } catch (_) {}
+  }
+  const BRIDGE_GEN = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const __cleanupCallbacks = [];
+  window.__multiAiWebBridgeGen = BRIDGE_GEN;
   window.__multiAiWebBridgeLoaded = true;
+  try {
+    document.documentElement.dataset.multiAiBridgeGen = BRIDGE_GEN;
+  } catch (_) {}
+  window.__multiAiWebBridgeCleanup = () => {
+    for (const fn of __cleanupCallbacks.splice(0)) {
+      try {
+        fn();
+      } catch (_) {}
+    }
+  };
+  let isBridgeAutoSending = false;
+
+  function isCurrentBridgeGen() {
+    if (window.__multiAiWebBridgeGen !== BRIDGE_GEN) return false;
+    if (document.documentElement && document.documentElement.dataset.multiAiBridgeGen !== BRIDGE_GEN) return false;
+    try {
+      return Boolean(chrome.runtime && chrome.runtime.id);
+    } catch (_) {
+      return false;
+    }
+  }
 
   function escapeRegExp(s) {
     return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -343,16 +371,21 @@
 
   function hasMcpChipInEditor(input, matchRe, mentionQuery) {
     if (!input || !matchRe) return false;
+    // 严格核验 Gemini 真实 @ 芯片 DOM（带 data-at-mention-chip / data-doc-chip-title），拒绝纯文本误判
+    const strictChips = input.querySelectorAll(
+      '[data-at-mention-chip="true"], [data-doc-chip-title], span.at-mention-chip, [contenteditable="false"]'
+    );
+    for (const c of strictChips) {
+      const chipTitle = (c.getAttribute("data-doc-chip-title") || c.innerText || c.textContent || "").trim();
+      if (matchRe.test(chipTitle) && chipTitle.length <= 120) return true;
+    }
     const scope = input.closest("input-area-v2, .input-area-container, .text-input-field, form") || input.parentElement || input;
-    const chipSel = '[contenteditable="false"], [data-extension-id], [data-mention], [class*="mention"], [class*="chip"], mat-chip, button, span';
+    const chipSel = '[data-at-mention-chip="true"], [data-doc-chip-title], [data-extension-id], [data-mention], mat-chip';
     for (const c of scope.querySelectorAll(chipSel)) {
       if (!isVisible(c)) continue;
-      const txt = (c.innerText || c.textContent || "").trim();
-      if (matchRe.test(txt) && txt.length <= 80) return true;
+      const txt = (c.getAttribute("data-doc-chip-title") || c.innerText || c.textContent || "").trim();
+      if (matchRe.test(txt) && txt.length <= 120) return true;
     }
-    const rawTxt = (input.innerText || input.textContent || "").trim();
-    const plainQuery = mentionQuery ? `@${mentionQuery}`.toLowerCase() : "";
-    if (matchRe.test(rawTxt) && rawTxt.toLowerCase() !== plainQuery) return true;
     return false;
   }
 
@@ -370,34 +403,40 @@
     if (!matchRe) {
       return { selected: false, reason: "mention_match_not_configured" };
     }
-    clearEditor(input);
-    typeChar(input, "@");
-    await sleep(350);
-    for (const ch of query) {
-      typeChar(input, ch);
-      await sleep(90);
-    }
-    for (let i = 0; i < 16; i++) {
-      await sleep(150);
-      const opt = findMcpMentionOption(input, matchRe);
-      if (opt) {
-        const matchedText = (opt.innerText || opt.textContent || "").trim().replace(/\s+/g, " ");
-        clickElement(opt);
-        await sleep(400);
-        if (hasMcpChipInEditor(input, matchRe, query)) {
-          return { selected: true, matchedText };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const curInput = findInputBox() || input;
+      if (!curInput) return { selected: false, reason: "input_missing" };
+      clearEditor(curInput);
+      await sleep(attempt === 0 ? 120 : 220);
+      curInput.focus();
+      typeChar(curInput, "@");
+      await sleep(360);
+      for (const ch of query) {
+        typeChar(curInput, ch);
+        await sleep(95);
+      }
+      for (let i = 0; i < 16; i++) {
+        await sleep(150);
+        const opt = findMcpMentionOption(curInput, matchRe);
+        if (opt) {
+          const matchedText = (opt.innerText || opt.textContent || "").trim().replace(/\s+/g, " ");
+          clickElement(opt);
+          await sleep(400);
+          if (hasMcpChipInEditor(curInput, matchRe, query)) {
+            return { selected: true, matchedText };
+          }
+          opt.click();
+          await sleep(350);
+          if (hasMcpChipInEditor(curInput, matchRe, query)) {
+            return { selected: true, matchedText };
+          }
+          return {
+            selected: false,
+            matchedText,
+            reason: "clicked_option_but_chip_not_verified",
+            overlayItems: collectOverlayTexts(15),
+          };
         }
-        opt.click();
-        await sleep(350);
-        if (hasMcpChipInEditor(input, matchRe, query)) {
-          return { selected: true, matchedText };
-        }
-        return {
-          selected: false,
-          matchedText,
-          reason: "clicked_option_but_chip_not_verified",
-          overlayItems: collectOverlayTexts(15),
-        };
       }
     }
     return { selected: false, reason: `option_not_found_after_@${query}`, overlayItems: collectOverlayTexts(15) };
@@ -744,6 +783,15 @@
     }
     const suffix = notes.length ? `（${notes.join("｜")}）` : "";
     return { ok: true, mcpSelected, detail: `已发送${suffix}` };
+  }
+
+  async function insertAndSendGuarded(req) {
+    isBridgeAutoSending = true;
+    try {
+      return await insertAndSend(req);
+    } finally {
+      isBridgeAutoSending = false;
+    }
   }
 
   // ── 1:1 实时留档与只读排障遥测（工具授权保持人工确认，不自动点击授权按钮） ──────
@@ -1697,6 +1745,479 @@
 
   initTranscriptMirror();
 
+  // ── 人工续聊 MCP 芯片防漏守卫（可配置、默认仅在填了 MCP 匹配名/触发词后生效） ──
+  const manualGuardState = {
+    enabled: true,
+    mcpQuery: "",
+    mcpMatch: "",
+    overrides: {},
+    newChatEnabled: true,
+    boundConvIds: new Set(),
+    busy: false,
+    bypassOnce: false,
+    forcePlainUntil: 0,
+    pillEl: null,
+    toggleBtn: null,
+    attachBtn: null,
+    toastEl: null,
+    toastTimer: null,
+  };
+
+  function getManualMcpConfig() {
+    const query = String(manualGuardState.mcpQuery || "").trim();
+    const match = String(manualGuardState.mcpMatch || "").trim();
+    const matchRe = buildMentionRegex(match, query);
+    return { query: query || match.split(/\s+/)[0] || "", match: match || query, matchRe, configured: Boolean(matchRe) };
+  }
+
+  function refreshBoundBridgeConvs(force = false) {
+    try {
+      if (!isCurrentBridgeGen()) return;
+      chrome.runtime.sendMessage({ type: "GET_BOUND_BRIDGE_CONVS", force: Boolean(force) }, (res) => {
+        if (chrome.runtime.lastError || !res || !res.ok || !Array.isArray(res.ids)) return;
+        manualGuardState.boundConvIds = new Set(res.ids);
+        updateGuardPillUI();
+      });
+    } catch (_) {}
+  }
+
+  function getCurrentConvMcpPolicy() {
+    const convId = extractConvIdFromHref(window.location.href);
+    const isBound = Boolean(convId && manualGuardState.boundConvIds.has(convId));
+    const hasOverride = Boolean(convId && Object.prototype.hasOwnProperty.call(manualGuardState.overrides, convId));
+    const active = convId
+      ? (hasOverride ? Boolean(manualGuardState.overrides[convId]) : true)
+      : Boolean(manualGuardState.newChatEnabled);
+    return { convId, isBound, hasOverride, active };
+  }
+
+  function isMentionPopupVisible() {
+    const els = document.querySelectorAll('.cdk-overlay-container [role="option"], .cdk-overlay-container button.at-mentions-v2-item, [role="listbox"] [role="option"]');
+    for (const el of els) {
+      if (isVisible(el)) return true;
+    }
+    return false;
+  }
+
+  function showGuardToast(msg, isWarn = false, durationMs = 2600) {
+    if (!document.body) return;
+    if (!manualGuardState.toastEl || !document.body.contains(manualGuardState.toastEl)) {
+      const el = document.createElement("div");
+      el.setAttribute("data-multi-ai-guard-ui", "1");
+      el.setAttribute("data-multi-ai-guard-role", "toast");
+      el.style.cssText = [
+        "position:fixed",
+        "z-index:2147483001",
+        "right:18px",
+        "bottom:112px",
+        "max-width:360px",
+        "padding:8px 12px",
+        "border-radius:10px",
+        "font-family:system-ui,sans-serif",
+        "font-size:12px",
+        "line-height:1.45",
+        "box-shadow:0 6px 20px rgba(0,0,0,0.18)",
+        "pointer-events:none",
+        "transition:opacity 0.2s ease",
+      ].join(";");
+      document.body.appendChild(el);
+      manualGuardState.toastEl = el;
+    }
+    const el = manualGuardState.toastEl;
+    el.textContent = msg;
+    el.style.background = isWarn ? "#fef3c7" : "#e8f0fe";
+    el.style.color = isWarn ? "#92400e" : "#174ea6";
+    el.style.border = isWarn ? "1px solid #f59e0b" : "1px solid #8ab4f8";
+    el.style.opacity = "1";
+    el.style.display = "block";
+    if (manualGuardState.toastTimer) clearTimeout(manualGuardState.toastTimer);
+    manualGuardState.toastTimer = setTimeout(() => {
+      if (manualGuardState.toastEl) manualGuardState.toastEl.style.opacity = "0";
+    }, durationMs);
+  }
+
+  function insertTextPreserveLines(input, text) {
+    const raw = String(text || "");
+    if (!raw) return;
+    if (!raw.includes("\n") || input.tagName === "TEXTAREA" || input.tagName === "INPUT") {
+      insertTextAtCaret(input, raw);
+      return;
+    }
+    const lines = raw.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (i > 0) {
+        const okBr = document.execCommand("insertLineBreak", false);
+        if (!okBr) insertTextAtCaret(input, "\n");
+      }
+      if (lines[i]) insertTextAtCaret(input, lines[i]);
+    }
+  }
+
+  async function attachMcpChipForManualUser(input, autoSend) {
+    const cfg = getManualMcpConfig();
+    if (!cfg.configured || !input || manualGuardState.busy) return { ok: false, reason: "not_ready" };
+    manualGuardState.busy = true;
+    const rawDraft = (input.innerText || input.value || "").replace(/\u200B/g, "").trim();
+    const leadingRe = new RegExp(`^(?:@\\s*${escapeRegExp(cfg.match).replace(/\\ /g, "\\\\s+")}[\\s:：,-]*)+`, "i");
+    const cleanDraft = rawDraft.replace(leadingRe, "").trim();
+    try {
+      if (hasMcpChipInEditor(input, cfg.matchRe, cfg.query)) {
+        if (autoSend) {
+          const btn = findSendButton();
+          if (btn) {
+            manualGuardState.bypassOnce = true;
+            try {
+              btn.click();
+            } finally {
+              setTimeout(() => { manualGuardState.bypassOnce = false; }, 160);
+            }
+          }
+        } else {
+          showGuardToast(`输入框已挂上 @${cfg.match} 芯片`, false, 1800);
+        }
+        return { ok: true, already: true };
+      }
+
+      const mcpRes = await trySelectMcpMention(input, cfg.query, cfg.match);
+      if (mcpRes && mcpRes.selected) {
+        moveCaretToEnd(input);
+        if (cleanDraft) {
+          const curTxt = input.innerText || input.textContent || "";
+          const sep = /\s$/.test(curTxt) ? "" : " ";
+          insertTextPreserveLines(input, sep + cleanDraft);
+        }
+        if (hasMcpChipInEditor(input, cfg.matchRe, cfg.query)) {
+          if (autoSend) {
+            let sendBtn = null;
+            for (let i = 0; i < 12; i++) {
+              await sleep(160);
+              sendBtn = findSendButton();
+              if (sendBtn) break;
+            }
+            if (sendBtn) {
+              manualGuardState.bypassOnce = true;
+              try {
+                sendBtn.click();
+              } finally {
+                setTimeout(() => { manualGuardState.bypassOnce = false; }, 160);
+              }
+              showGuardToast(`已自动补挂 @${cfg.match} 并发送`, false, 2200);
+              return { ok: true, sent: true };
+            }
+            showGuardToast("已挂上 MCP 芯片，但发送按钮未就绪，请直接点发送", true, 3500);
+            return { ok: true, sent: false };
+          }
+          showGuardToast(`已挂上 @${cfg.match} 芯片`, false, 2000);
+          return { ok: true, sent: false };
+        }
+      }
+
+      const liveInput = findInputBox() || input;
+      if (liveInput) {
+        pressEscape(liveInput);
+        await sleep(100);
+        clearEditor(liveInput);
+        if (rawDraft) {
+          insertTextPreserveLines(liveInput, rawDraft);
+          moveCaretToEnd(liveInput);
+        }
+      }
+      manualGuardState.forcePlainUntil = Date.now() + 8000;
+      showGuardToast(`未能自动挂上 MCP 芯片，原文已保留；可手动 @${cfg.match}，或 8 秒内再按一次纯文本发送`, true, 5000);
+      return { ok: false, reason: (mcpRes && mcpRes.reason) || "chip_select_failed" };
+    } finally {
+      manualGuardState.busy = false;
+      updateGuardPillUI();
+    }
+  }
+
+  function ensureGuardPill() {
+    if (!isCurrentBridgeGen()) {
+      window.__multiAiWebBridgeCleanup();
+      return null;
+    }
+    if (manualGuardState.pillEl && document.body && document.body.contains(manualGuardState.pillEl)) {
+      for (const extra of document.querySelectorAll('[data-multi-ai-guard-ui="1"]')) {
+        if (extra === manualGuardState.pillEl || extra === manualGuardState.toastEl) continue;
+        if (manualGuardState.pillEl.contains(extra)) continue;
+        extra.remove();
+      }
+      return manualGuardState.pillEl;
+    }
+    if (!document.body) return null;
+    for (const stale of document.querySelectorAll('[data-multi-ai-guard-ui="1"]')) {
+      stale.remove();
+    }
+    const wrap = document.createElement("div");
+    wrap.id = "multi-ai-mcp-guard-pill";
+    wrap.setAttribute("data-multi-ai-guard-ui", "1");
+    wrap.setAttribute("data-multi-ai-guard-role", "pill");
+    wrap.style.cssText = [
+      "position:fixed",
+      "z-index:2147483000",
+      "display:none",
+      "align-items:center",
+      "gap:4px",
+      "padding:2px 4px",
+      "border-radius:999px",
+      "background:rgba(255,255,255,0.92)",
+      "border:1px solid rgba(60,64,67,0.18)",
+      "box-shadow:0 2px 8px rgba(0,0,0,0.10)",
+      "backdrop-filter:blur(6px)",
+      "font-family:system-ui,sans-serif",
+      "font-size:11px",
+      "user-select:none",
+    ].join(";");
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.setAttribute("data-multi-ai-guard-ui", "1");
+    toggleBtn.style.cssText = "border:none;border-radius:999px;padding:2px 8px;cursor:pointer;font-size:11px;font-weight:600;line-height:1.4;";
+    toggleBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const policy = getCurrentConvMcpPolicy();
+      const nextVal = !policy.active;
+      if (policy.convId) {
+        manualGuardState.overrides[policy.convId] = nextVal;
+        const keys = Object.keys(manualGuardState.overrides);
+        if (keys.length > 120) delete manualGuardState.overrides[keys[0]];
+        try {
+          chrome.storage.local.set({ manualMcpConvOverrides: manualGuardState.overrides });
+        } catch (_) {}
+      } else {
+        manualGuardState.newChatEnabled = nextVal;
+      }
+      updateGuardPillUI();
+      showGuardToast(nextVal ? "本会话已开启 MCP 自动续挂" : "本会话已关闭 MCP 自动续挂", false, 2000);
+    });
+
+    const attachBtn = document.createElement("button");
+    attachBtn.type = "button";
+    attachBtn.textContent = "+MCP";
+    attachBtn.setAttribute("data-multi-ai-guard-ui", "1");
+    attachBtn.style.cssText = "border:1px solid rgba(26,115,232,0.35);background:#e8f0fe;color:#1967d2;border-radius:999px;padding:2px 7px;cursor:pointer;font-size:11px;font-weight:600;line-height:1.4;";
+    attachBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const box = findInputBox();
+      if (box) attachMcpChipForManualUser(box, false);
+    });
+
+    wrap.appendChild(toggleBtn);
+    wrap.appendChild(attachBtn);
+    document.body.appendChild(wrap);
+    manualGuardState.pillEl = wrap;
+    manualGuardState.toggleBtn = toggleBtn;
+    manualGuardState.attachBtn = attachBtn;
+    return wrap;
+  }
+
+  function updateGuardPillUI() {
+    const wrap = ensureGuardPill();
+    if (!wrap) return;
+    const cfg = getManualMcpConfig();
+    const input = findInputBox();
+    if (!manualGuardState.enabled || !cfg.configured || !input || !isVisible(input)) {
+      wrap.style.display = "none";
+      return;
+    }
+    const anchor = input.closest("input-area-v2, .input-area-container, fieldset") || input;
+    const r = anchor.getBoundingClientRect();
+    if (!r || r.width < 80 || r.height < 20) {
+      wrap.style.display = "none";
+      return;
+    }
+    const policy = getCurrentConvMcpPolicy();
+    const tBtn = manualGuardState.toggleBtn;
+    if (policy.active) {
+      tBtn.textContent = "● MCP续挂:开";
+      tBtn.style.background = "#e6f4ea";
+      tBtn.style.color = "#137333";
+      tBtn.title = `发送时漏芯片将自动补挂 @${cfg.match}（Alt+Enter 单次跳过，点击可关闭）`;
+    } else {
+      tBtn.textContent = "○ MCP续挂:关";
+      tBtn.style.background = "#f1f3f4";
+      tBtn.style.color = "#5f6368";
+      tBtn.title = "当前会话不自动挂 MCP（点击可开启）";
+    }
+    manualGuardState.attachBtn.title = `立即为当前输入框挂载 @${cfg.match} 芯片（保留草稿）`;
+    wrap.style.top = `${Math.max(8, r.top - 28)}px`;
+    wrap.style.right = `${Math.max(12, window.innerWidth - r.right + 4)}px`;
+    wrap.style.display = "flex";
+  }
+
+  function initManualMcpGuard() {
+    try {
+      chrome.storage.local.get(
+        ["manualMcpGuardEnabled", "manualMcpQuery", "manualMcpMatch", "manualMcpConvOverrides"],
+        (st) => {
+          if (chrome.runtime.lastError) return;
+          manualGuardState.enabled = st.manualMcpGuardEnabled !== false;
+          manualGuardState.mcpQuery = String(st.manualMcpQuery || "").trim();
+          manualGuardState.mcpMatch = String(st.manualMcpMatch || "").trim();
+          if (st.manualMcpConvOverrides && typeof st.manualMcpConvOverrides === "object") {
+            manualGuardState.overrides = { ...st.manualMcpConvOverrides };
+          }
+          refreshBoundBridgeConvs(true);
+          updateGuardPillUI();
+        }
+      );
+      const onStorageChanged = (changes, area) => {
+        if (area !== "local") return;
+        if (changes.manualMcpGuardEnabled) manualGuardState.enabled = changes.manualMcpGuardEnabled.newValue !== false;
+        if (changes.manualMcpQuery) manualGuardState.mcpQuery = String(changes.manualMcpQuery.newValue || "").trim();
+        if (changes.manualMcpMatch) manualGuardState.mcpMatch = String(changes.manualMcpMatch.newValue || "").trim();
+        if (changes.manualMcpConvOverrides && changes.manualMcpConvOverrides.newValue) {
+          manualGuardState.overrides = { ...changes.manualMcpConvOverrides.newValue };
+        }
+        updateGuardPillUI();
+      };
+      chrome.storage.onChanged.addListener(onStorageChanged);
+      __cleanupCallbacks.push(() => {
+        try { chrome.storage.onChanged.removeListener(onStorageChanged); } catch (_) {}
+      });
+    } catch (_) {}
+
+    let interceptedEnterUntil = 0;
+
+    const swallowFollowupEnter = (e) => {
+      if (!isCurrentBridgeGen()) { window.__multiAiWebBridgeCleanup(); return; }
+      if (!e.isTrusted) return;
+      if (!(manualGuardState.busy || Date.now() < interceptedEnterUntil)) return;
+      if (e.type === "beforeinput") {
+        if (e.inputType === "insertParagraph" || e.inputType === "insertLineBreak") {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+        }
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+      }
+    };
+
+    const onKeyDown = (e) => {
+      if (!isCurrentBridgeGen()) { window.__multiAiWebBridgeCleanup(); return; }
+      if (!e.isTrusted) return;
+      if (e.key !== "Enter" || e.shiftKey || e.metaKey || e.isComposing) return;
+      if (isBridgeAutoSending || manualGuardState.bypassOnce) return;
+      const cfg = getManualMcpConfig();
+      if (!manualGuardState.enabled || !cfg.configured) return;
+      const input = findInputBox();
+      if (!input || !input.contains(e.target)) return;
+      if (manualGuardState.busy) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (isMentionPopupVisible()) return;
+      if (e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const btn = findSendButton();
+        if (btn) {
+          manualGuardState.bypassOnce = true;
+          try { btn.click(); } finally { setTimeout(() => { manualGuardState.bypassOnce = false; }, 160); }
+        }
+        return;
+      }
+      const policy = getCurrentConvMcpPolicy();
+      if (!policy.active) return;
+      const rawDraft = (input.innerText || input.value || "").replace(/\u200B/g, "").trim();
+      if (!rawDraft) return;
+      if (hasMcpChipInEditor(input, cfg.matchRe, cfg.query)) return;
+      if (Date.now() < manualGuardState.forcePlainUntil) {
+        manualGuardState.forcePlainUntil = 0;
+        return;
+      }
+      interceptedEnterUntil = Date.now() + 700;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      attachMcpChipForManualUser(input, true);
+    };
+
+    const onClick = (e) => {
+      if (!isCurrentBridgeGen()) { window.__multiAiWebBridgeCleanup(); return; }
+      if (!e.isTrusted || e.altKey) return;
+      if (isBridgeAutoSending || manualGuardState.bypassOnce) return;
+      const cfg = getManualMcpConfig();
+      if (!manualGuardState.enabled || !cfg.configured) return;
+      const sendBtn = findSendButton();
+      if (!sendBtn) return;
+      const clickedBtn = e.target && e.target.closest ? e.target.closest('button, [role="button"]') : null;
+      if (!clickedBtn || (clickedBtn !== sendBtn && !sendBtn.contains(clickedBtn))) return;
+      if (manualGuardState.busy) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        return;
+      }
+      const policy = getCurrentConvMcpPolicy();
+      if (!policy.active) return;
+      const input = findInputBox();
+      if (!input) return;
+      const rawDraft = (input.innerText || input.value || "").replace(/\u200B/g, "").trim();
+      if (!rawDraft) return;
+      if (hasMcpChipInEditor(input, cfg.matchRe, cfg.query)) return;
+      if (Date.now() < manualGuardState.forcePlainUntil) {
+        manualGuardState.forcePlainUntil = 0;
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      attachMcpChipForManualUser(input, true);
+    };
+
+    const onResize = () => {
+      if (!isCurrentBridgeGen()) { window.__multiAiWebBridgeCleanup(); return; }
+      updateGuardPillUI();
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keypress", swallowFollowupEnter, true);
+    window.addEventListener("keyup", swallowFollowupEnter, true);
+    window.addEventListener("beforeinput", swallowFollowupEnter, true);
+    window.addEventListener("click", onClick, true);
+    window.addEventListener("resize", onResize);
+
+    let lastGuardHref = window.location.href;
+    const guardTimer = setInterval(() => {
+      if (!isCurrentBridgeGen()) {
+        clearInterval(guardTimer);
+        window.__multiAiWebBridgeCleanup();
+        return;
+      }
+      if (window.location.href !== lastGuardHref) {
+        lastGuardHref = window.location.href;
+        manualGuardState.forcePlainUntil = 0;
+        refreshBoundBridgeConvs(false);
+      }
+      updateGuardPillUI();
+    }, 350);
+
+    __cleanupCallbacks.push(() => {
+      clearInterval(guardTimer);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keypress", swallowFollowupEnter, true);
+      window.removeEventListener("keyup", swallowFollowupEnter, true);
+      window.removeEventListener("beforeinput", swallowFollowupEnter, true);
+      window.removeEventListener("click", onClick, true);
+      window.removeEventListener("resize", onResize);
+      if (manualGuardState.pillEl) manualGuardState.pillEl.remove();
+      if (manualGuardState.toastEl) manualGuardState.toastEl.remove();
+    });
+  }
+
+  initManualMcpGuard();
+
   chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
     if (req && req.type === "SYNC_TRANSCRIPT_NOW") {
       pushTranscriptNow(true, "manual")
@@ -1705,7 +2226,7 @@
       return true;
     }
     if (req && req.type === "SEND_WEB_AI_TEXT") {
-      insertAndSend(req)
+      insertAndSendGuarded(req)
         .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ ok: false, detail: String(err) }));
       return true;
@@ -1715,6 +2236,8 @@
         const cid = extractConvIdFromHref(window.location.href);
         const title = cid ? extractConversationTitle(cid) : "";
         const ps = capturePageState();
+        const box = findInputBox();
+        const inputDraft = box ? String(box.innerText || box.value || "").replace(/\u200B/g, "").trim() : "";
         sendResponse({
           ok: true,
           data: {
@@ -1723,6 +2246,7 @@
             title: isGenericChatTitle(title) ? "" : title,
             is_streaming: Boolean(ps && ps.is_streaming),
             approval_active: Boolean(ps && ps.approval_card && ps.approval_card.active),
+            input_draft: inputDraft.slice(0, 200),
           },
         });
       } catch (err) {

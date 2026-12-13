@@ -25,6 +25,8 @@ HEADER_PAT = re.compile(r"^〔(?P<body>[^〕]*)〕\s*$")
 FIELD_PAT = re.compile(r"(任务|消息|回|发|收)\s*(?P<v>[^\s·〕]+)")
 ORIGIN_PAT = re.compile(r"^\[ORIGIN\s+peer_agent=(?P<name>[^\s\]|]+)[^\]]*\]\s*$")
 ADDR_SEP = "|"
+_LEG_PAT = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
+REPLY_CARD_MARK = "〔回信卡｜"
 
 
 def addr(leg: str, host: str, session: str) -> str:
@@ -32,11 +34,90 @@ def addr(leg: str, host: str, session: str) -> str:
     return ADDR_SEP.join([(leg or "").strip(), (host or "").strip(), (session or "").strip()])
 
 
+def normalize_addr(value: str) -> str:
+    """把 leg|host|session、leg/host/session 或 leg:host:session 统一归一为规范 leg|host|session。
+
+    仅在拆出恰好 3 段非空无空白字段且首段为合法平台名时通过，避免误伤路径或 URL。
+    """
+    raw = (value or "").strip()
+    if not raw or any(c.isspace() for c in raw):
+        return ""
+    for sep in (ADDR_SEP, "/", ":"):
+        if sep not in raw:
+            continue
+        parts = raw.split(sep)
+        if len(parts) == 3 and all(parts) and _LEG_PAT.match(parts[0]):
+            return ADDR_SEP.join(parts)
+    return ""
+
+
+def cli_safe_addr(value: str) -> str:
+    """返回不含 `|` 的命令行安全回程写法（leg/host/session），避开 cmd.exe 管道拆分。"""
+    norm = normalize_addr(value)
+    return norm.replace(ADDR_SEP, "/") if norm else (value or "").strip()
+
+
 def split_addr(value: str) -> dict:
-    parts = (value or "").split(ADDR_SEP)
-    if len(parts) != 3 or any(not part or any(c.isspace() for c in part) for part in parts):
+    norm = normalize_addr(value)
+    if not norm:
         return {}
+    parts = norm.split(ADDR_SEP)
     return {"leg": parts[0], "hostId": parts[1], "sessionId": parts[2]}
+
+
+def reply_card(from_addr: str, *, to_addr: str = "", sender_title: str = "") -> str:
+    """生成标准化回信后缀卡（紧凑单行），减少回信手编命令出错与新旧窗张冠李戴。"""
+    src = split_addr(from_addr)
+    if not src:
+        return ""
+    leg, sid = src["leg"].lower(), src["sessionId"]
+    if not sid or sid.lower() in ("new", "mcp", "unknown"):
+        return ""
+    dst = split_addr(to_addr) if to_addr else {}
+    dst_leg = dst.get("leg", "").lower()
+    safe_from = cli_safe_addr(from_addr)
+    parts = []
+    clean_title = " ".join(str(sender_title or "").split())[:48]
+    if clean_title:
+        parts.append(f"发件窗：{clean_title}")
+    parts.append(f"回程：{safe_from}")
+
+    if dst_leg in ("cloud", "web_ai", "gemini"):
+        target_map = {"codex": "codex", "harbor": "harbor", "antigravity": "antigravity"}
+        t_name = target_map.get(leg, leg)
+        if t_name == "codex":
+            parts.append(f'工具：collab_send(target="codex", target_window="{sid}", mode="queue")')
+        else:
+            parts.append(f'工具：collab_send(target="{t_name}", target_window="{sid}")')
+        parts.append("防错：若用户当轮改指新窗名，以用户点名为准，禁回旧窗")
+    elif leg == "codex":
+        parts.append(
+            f"命令：bin\\mar.ps1 run --agent <agent> send_codex --reply-to {safe_from} --mode queue --file <reply_file>"
+        )
+        parts.append("防错：回信走 --reply-to（勿裸用 --thread）；若用户改指新窗以点名为准")
+    elif leg == "harbor":
+        parts.append(
+            f"命令：bin\\mar.ps1 run --agent <agent> reach_dsh -- --no-ask --session-id {sid} --mode steer --file <reply_file>"
+        )
+        parts.append("防错：直投原会话号，禁猜最近窗")
+    elif leg == "antigravity":
+        parts.append(f"直投：antigravity 目标 {sid}")
+        parts.append("防错：若用户改指新窗以点名为准")
+    return "〔回信卡｜" + "｜".join(parts) + "〕"
+
+
+def append_reply_card(text: str, *, from_addr: str, to_addr: str = "",
+                      sender_title: str = "", one_line: bool = False) -> str:
+    """幂等追加标准回信后缀卡；已有回信卡或无有效回程会话号时原样返回。"""
+    body = (text or "").strip()
+    if not body or REPLY_CARD_MARK in body:
+        return body
+    card = reply_card(from_addr, to_addr=to_addr, sender_title=sender_title)
+    if not card:
+        return body
+    if one_line:
+        return f"{body} {card}"
+    return f"{body}\n\n{card}"
 
 
 def digest(text: str) -> str:
@@ -133,16 +214,21 @@ def parse(text: str) -> dict:
 
 
 def for_delivery(text: str, *, to_addr: str, peer_agent: str,
-                 from_addr: str = "", task_id: str = "", msg_id: str = "") -> str:
-    """保留已有合法信封字段，并复验目标。补齐的地址随正文进入会话。"""
+                 from_addr: str = "", task_id: str = "", msg_id: str = "",
+                 sender_title: str = "", with_reply_card: bool = True) -> str:
+    """保留已有合法信封字段，并复验目标。补齐的地址与回信后缀卡随正文进入会话。"""
     header = parse(text)
-    if not split_addr(to_addr) or (header.get("to") and header["to"] != to_addr):
+    norm_to = normalize_addr(to_addr)
+    norm_hdr_to = normalize_addr(header.get("to", "")) if header.get("to") else ""
+    if not norm_to or (norm_hdr_to and norm_hdr_to != norm_to):
         raise ValueError("信封收件地址与已选窗口不符")
-    if header.get("from") and from_addr and header["from"] != from_addr:
+    norm_from = normalize_addr(from_addr) if from_addr else ""
+    norm_hdr_from = normalize_addr(header.get("from", "")) if header.get("from") else ""
+    if norm_hdr_from and norm_from and norm_hdr_from != norm_from:
         raise ValueError("正文已有发件地址，与本次发件地址不同")
-    sender = header.get("from") or from_addr
-    if sender and not split_addr(sender):
-        raise ValueError("发件地址应为 平台|主机|会话")
+    sender = norm_hdr_from or norm_from
+    if (header.get("from") or from_addr) and not sender:
+        raise ValueError("发件地址应为 平台|主机|会话（也兼容 平台/主机/会话）")
     lines = text.strip().splitlines()
     if lines and ORIGIN_PAT.match(lines[0].strip()):
         lines = lines[1:]
@@ -153,8 +239,11 @@ def for_delivery(text: str, *, to_addr: str, peer_agent: str,
         lines = lines[1:]
     env = new_envelope(task_id=task_id or header.get("taskId", ""), reply_to=header.get("replyTo", ""),
                        msg_id=msg_id or header.get("msgId", ""), peer_agent=peer_agent,
-                       from_addr=sender, to_addr=to_addr)
-    return wrap("\n".join(lines).lstrip("\n"), env)
+                       from_addr=sender, to_addr=norm_to)
+    body = "\n".join(lines).lstrip("\n")
+    if with_reply_card and sender:
+        body = append_reply_card(body, from_addr=sender, to_addr=norm_to, sender_title=sender_title)
+    return wrap(body, env)
 
 
 def accept_incoming(text: str, seen: dict | None = None) -> dict:

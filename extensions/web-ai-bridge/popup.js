@@ -6,17 +6,24 @@ async function refresh() {
     "bridgeBase",
     "bridgeToken",
     "mirrorEnabled",
+    "manualMcpGuardEnabled",
+    "manualMcpQuery",
+    "manualMcpMatch",
     "lastStatus",
     "lastMirrorStatus",
   ]);
   const base = st.bridgeBase || DEFAULT_BRIDGE_BASE;
   const tok = st.bridgeToken || "";
   const mirrorOn = st.mirrorEnabled !== false;
+  const guardOn = st.manualMcpGuardEnabled !== false;
 
   document.getElementById("bridgeBase").value = base;
   document.getElementById("bridgeToken").value = tok;
+  document.getElementById("manualMcpQuery").value = st.manualMcpQuery || "";
+  document.getElementById("manualMcpMatch").value = st.manualMcpMatch || "";
   document.getElementById("toggleBtn").textContent = st.paused ? "恢复投递轮询" : "暂停投递轮询";
   document.getElementById("toggleMirrorBtn").textContent = mirrorOn ? "暂停 1:1 留档" : "开启 1:1 留档";
+  document.getElementById("toggleGuardBtn").textContent = guardOn ? "人工续聊防漏:开" : "人工续聊防漏:关";
   document.getElementById("statusBox").textContent =
     `${st.paused ? "[投递暂停] " : "[投递运行] "}${st.lastStatus || "等待消息..."}`;
   document.getElementById("mirrorBox").textContent =
@@ -47,6 +54,8 @@ async function refresh() {
 document.getElementById("saveBtn").addEventListener("click", async () => {
   const val = document.getElementById("bridgeBase").value.trim();
   const tok = document.getElementById("bridgeToken").value.trim();
+  const mcpQuery = document.getElementById("manualMcpQuery").value.trim();
+  const mcpMatch = document.getElementById("manualMcpMatch").value.trim();
   if (!/^http:\/\/127\.0\.0\.1:\d{2,5}$/.test(val)) {
     document.getElementById("statusBox").textContent = "地址必须形如 http://127.0.0.1:8796";
     return;
@@ -54,8 +63,16 @@ document.getElementById("saveBtn").addEventListener("click", async () => {
   await chrome.storage.local.set({
     bridgeBase: val,
     bridgeToken: tok,
+    manualMcpQuery: mcpQuery,
+    manualMcpMatch: mcpMatch,
     lastStatus: `已更新配置：${val}`,
   });
+  refresh();
+});
+
+document.getElementById("toggleGuardBtn").addEventListener("click", async () => {
+  const st = await chrome.storage.local.get(["manualMcpGuardEnabled"]);
+  await chrome.storage.local.set({ manualMcpGuardEnabled: st.manualMcpGuardEnabled === false });
   refresh();
 });
 

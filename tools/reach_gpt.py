@@ -987,14 +987,19 @@ def _register_created_window(reg_path: str, thread_id: str, cwd: str, title: str
 
 def new_window_body(raw_body: str, *, from_addr: str = "", task_id: str = "") -> str:
     match = re.search(r"peer_agent=([A-Za-z0-9_\-]+)", ORIGIN_LINE)
+    norm_from = msg_envelope.normalize_addr(from_addr) if from_addr else ""
+    to_addr = f"codex|{LOCAL_HOST_ID}|new"
     envelope = msg_envelope.new_envelope(
         task_id=task_id,
-        from_addr=from_addr or None,
-        to_addr=f"codex|{LOCAL_HOST_ID}|new",
-        reply_to=from_addr or None,
+        from_addr=norm_from or None,
+        to_addr=to_addr,
+        reply_to=norm_from or None,
         peer_agent=match.group(1) if match else "desktop_bot",
     )
-    return msg_envelope.wrap(raw_body, envelope)
+    body = raw_body
+    if norm_from:
+        body = msg_envelope.append_reply_card(body, from_addr=norm_from, to_addr=to_addr)
+    return msg_envelope.wrap(body, envelope)
 
 
 def create_and_send(
