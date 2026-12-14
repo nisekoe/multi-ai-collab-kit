@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import html as _html
 import json
 import os
 import queue
@@ -27,6 +28,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import codex_draft
 import dsh_draft
@@ -37,6 +39,7 @@ IS_WINDOWS = os.name == "nt"
 HOST = "127.0.0.1"  # 卡片服务没有鉴权，固定只听本机；端口可用 CARD_PORT 改
 DEFAULT_PORT = 8790
 _inbox: "queue.Queue[tuple[dict, str]]" = queue.Queue()
+_draft_prompts: dict[str, str] = {}
 _CARD_LOCK = threading.Lock()
 _QID_RE = re.compile(r"^c[A-Za-z0-9_-]{3,48}$")
 _TK_READY = False
@@ -327,7 +330,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/pending"):
             return self._send(200, json.dumps(_pending(), ensure_ascii=False).encode())
         if self.path.startswith("/api/result"):
-            qid = self.path.split("id=", 1)[-1] if "id=" in self.path else ""
+            qs = parse_qs(urlparse(self.path).query)
+            qid = (qs.get("id") or [""])[0]
             rec = _read(qid)
             return self._send(200 if rec else 404, json.dumps(rec or {}, ensure_ascii=False).encode())
         if self.path in ("/", "/index.html"):
@@ -338,17 +342,25 @@ class Handler(BaseHTTPRequestHandler):
                      "background:#fff;padding:10px 12px;margin:6px 0;cursor:pointer}.m{color:#888;font-size:12px}</style>"]
             for it in _pending():
                 groups = it.get("groups") or _norm(it)
-                html = [f'<div class="c"><b>{it.get("title","")}</b><div class="m">{it.get("asker","")}</div>']
+                qid_esc = _html.escape(str(it.get("id") or ""), quote=True)
+                title_esc = _html.escape(str(it.get("title") or ""))
+                asker_esc = _html.escape(str(it.get("asker") or ""))
+                html_parts = [f'<div class="c"><b>{title_esc}</b><div class="m">{asker_esc}</div>']
                 idx = 0
                 for g in groups:
-                    html.append(f'<div class="g"><div class="gt">{g.get("title","")}</div>')
+                    g_title = _html.escape(str(g.get("title") or ""))
+                    html_parts.append(f'<div class="g"><div class="gt">{g_title}</div>')
                     for o in g["options"]:
-                        html.append(f'<button class="o" onclick="ans(\'{it["id"]}\',{idx})">{o.get("label","")}'
-                                    f'<div class="m">{o.get("description","")}</div></button>')
+                        o_label = _html.escape(str(o.get("label") or ""))
+                        o_desc = _html.escape(str(o.get("description") or ""))
+                        html_parts.append(
+                            f'<button class="o" onclick="ans(\'{qid_esc}\',{idx})">{o_label}'
+                            f'<div class="m">{o_desc}</div></button>'
+                        )
                         idx += 1
-                    html.append("</div>")
-                html.append("</div>")
-                parts.append("".join(html))
+                    html_parts.append("</div>")
+                html_parts.append("</div>")
+                parts.append("".join(html_parts))
             parts.append("<script>async function ans(id,i){await fetch('/api/answer',{method:'POST',"
                          "headers:{'Content-Type':'application/json'},body:JSON.stringify({id,choice:i})});location.reload()}</script>")
             return self._send(200, "".join(parts).encode("utf-8"), "text/html; charset=utf-8")
@@ -380,6 +392,8 @@ class Handler(BaseHTTPRequestHandler):
                    "asker": data.get("asker") or "", "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                    "status": "pending", "choice": None}
             _write(rec)
+            if draft_prompt:
+                _draft_prompts[qid] = draft_prompt
             _inbox.put((rec, draft_prompt))
             return self._send(200, json.dumps({"id": qid}, ensure_ascii=False).encode())
         if self.path.startswith("/api/answer"):
@@ -389,13 +403,18 @@ class Handler(BaseHTTPRequestHandler):
             rec = _read(qid)
             if not rec:
                 return self._send(404, b'{"error":"missing"}')
-            upd = {"status": "answered", "answered": time.strftime("%Y-%m-%d %H:%M:%S")}
+            draft_prompt = _draft_prompts.pop(qid, "")
             if "choices" in data:
-                upd["choices"] = data.get("choices")
+                rec.update(status="answered", answered=time.strftime("%Y-%m-%d %H:%M:%S"), choices=data.get("choices"))
+                _write(rec)
+                return self._send(200, b'{"ok":true}')
+            choice = data.get("choice")
+            flat = rec.get("flat") or []
+            if type(choice) is int and 0 <= choice < len(flat):
+                _answer_on_desktop(rec, choice, draft_prompt)
             else:
-                upd["choice"] = data.get("choice")
-            rec.update(upd)
-            _write(rec)
+                rec.update(status="answered", answered=time.strftime("%Y-%m-%d %H:%M:%S"), choice=choice)
+                _write(rec)
             return self._send(200, b'{"ok":true}')
         return self._send(404, b"{}")
 

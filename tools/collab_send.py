@@ -257,6 +257,8 @@ def build_delegate_command(
             cmd += ["--from-addr", from_addr]
         if no_reply:
             cmd.append("--no-reply")
+        if dry_run:
+            cmd.append("--dry-run")
         return cmd, env_extra
 
     if platform == "browser":

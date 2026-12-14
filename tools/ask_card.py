@@ -625,7 +625,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"新建窗口失败：{exc}", file=sys.stderr)
             return 5
     flat = [item for group in groups for item in group["options"]]
-    out = {"choice": flat.index(selected), "option": selected["label"], "target": target}
+    selected_id = selected.get("id")
+    choice_idx = next((i for i, item in enumerate(flat) if item.get("id") == selected_id), -1)
+    out = {"choice": choice_idx, "option": selected["label"], "target": target}
     if target != selected["id"]:
         out["created"] = target
     if body.strip():

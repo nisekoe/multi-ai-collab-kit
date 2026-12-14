@@ -126,7 +126,7 @@ def reply_card(from_addr: str, *, to_addr: str = "", sender_title: str = "",
     parts.append(f"回程：{safe_from}")
 
     if dst_leg in ("cloud", "web_ai", "gemini"):
-        target_map = {"codex": "codex", "harbor": "harbor", "antigravity": "antigravity"}
+        target_map = {"codex": "codex", "harbor": "dsh", "dsh": "dsh", "antigravity": "antigravity"}
         t_name = target_map.get(leg, leg)
         if t_name == "codex":
             parts.append(f'工具：collab_send(target="codex", target_window="{sid}", mode="queue")')

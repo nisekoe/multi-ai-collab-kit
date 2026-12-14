@@ -59,7 +59,6 @@ r"""飞书助手回话给桌面助手：一条命令，不用记 sessionId、不
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time

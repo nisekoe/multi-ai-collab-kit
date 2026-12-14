@@ -1014,9 +1014,9 @@ def new_window_body(raw_body: str, *, from_addr: str = "", task_id: str = "",
     to_addr = f"codex|{LOCAL_HOST_ID}|new"
     envelope = msg_envelope.new_envelope(
         task_id=task_id,
-        from_addr=norm_from or None,
+        from_addr=norm_from,
         to_addr=to_addr,
-        reply_to=norm_from or None,
+        reply_to=norm_from,
         peer_agent=match.group(1) if match else "desktop_bot",
     )
     body = raw_body

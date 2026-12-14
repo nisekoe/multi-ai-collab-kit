@@ -326,6 +326,90 @@ class TestDshAndBrowserCardDispatch(unittest.TestCase):
         cmd_b, _ = collab_send.build_delegate_command("browser", body_file=body, ask=True)
         self.assertIn("--ask", cmd_b)
 
+    def test_ask_card_pick_new_window_with_extra_field_does_not_crash(self):
+        fake_groups = [{
+            "title": "项目甲",
+            "kind": "project",
+            "options": [
+                {
+                    "id": "__new__:proj-1",
+                    "action": "new_window",
+                    "app": "antigravity",
+                    "project_id": "proj-1",
+                    "workspace_uri": "file:///f:/demo",
+                    "label": "＋ 在「项目甲」新建窗口",
+                }
+            ],
+        }]
+        # 模拟 _request_card 返回新建选项时附加 desktop_draft_requested 字段
+        picked_with_extra = {**fake_groups[0]["options"][0], "desktop_draft_requested": False}
+        delivered = []
+
+        class _FakeAdapter:
+            def deliver(self, target, body, **kwargs):
+                delivered.append((target, body))
+                return 0, {"ok": True, "target": target}
+
+        import antigravity_adapter
+
+        buf = io.StringIO()
+        with mock.patch.object(ask_card, "antigravity_groups", return_value=fake_groups), \
+                mock.patch.object(ask_card, "choose_from_groups", return_value=picked_with_extra), \
+                mock.patch.object(ask_card, "create_conversation", return_value="conv-new-888"), \
+                mock.patch.object(antigravity_adapter, "AntigravityAdapter", return_value=_FakeAdapter()), \
+                contextlib.redirect_stdout(buf):
+            rc = ask_card.main(["--from-antigravity", "--send-text", "新窗测试正文", "--no-wait"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(delivered, [("conv-new-888", "新窗测试正文")])
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["created"], "conv-new-888")
+        self.assertGreaterEqual(out["choice"], 0)
+
+    def test_reply_card_maps_harbor_to_dsh_for_cloud_ai(self):
+        import msg_envelope
+
+        card = msg_envelope.reply_card("harbor|local|session-abc-123", to_addr="web_ai|cloud|mcp")
+        self.assertIn('collab_send(target="dsh", target_window="session-abc-123")', card)
+        self.assertNotIn('target="harbor"', card)
+
+    def test_card_service_web_fallback_escapes_html_and_parses_query(self):
+        import card_service
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = card_service.CARD_DIR
+            card_service.CARD_DIR = Path(td)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), card_service.Handler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                rec = {
+                    "id": "c1234567890ab",
+                    "title": "<script>alert(1)</script>",
+                    "asker": "bot<x>",
+                    "groups": [{"title": "G<1>", "options": [{"id": "o1", "label": "<b>Opt</b>", "description": "d&1"}]}],
+                    "flat": [{"id": "o1", "label": "<b>Opt</b>", "description": "d&1"}],
+                    "status": "pending",
+                    "choice": None,
+                    "created": "2026-12-14 00:00:00",
+                }
+                card_service._write(rec)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"http://127.0.0.1:{port}/", timeout=5) as r:
+                    html_body = r.read().decode("utf-8")
+                self.assertNotIn("<script>alert(1)</script>", html_body)
+                self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_body)
+                with opener.open(f"http://127.0.0.1:{port}/api/result?id=c1234567890ab&ts=999", timeout=5) as r:
+                    res_json = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(res_json["id"], "c1234567890ab")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                card_service.CARD_DIR = old_dir
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
