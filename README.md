@@ -1,107 +1,177 @@
-# multi-ai-collab-kit v1.1.0
+<div align="center">
 
-> **一体化多 AI 协作总套件**：将 **Hub 核心治理框架（原 `multi-ai-rules` / MAR 分层规则同步）** 与 **多端异构 AI 活窗＋云端实时互联工具链** 完整合体——一个仓库搞定「极速搭 Hub → AI 助手自助迁移/建库 → 纳入新平台标准流 → 五端跨平台互联 → 云端网页 AI 实时直连」。
+# multi-ai-collab-kit
 
-实测跑通 **桌面端 DSH / IDE Antigravity / Codex 桌面端 / 网页版 Gemini** 四类异构平台实时协同（其他平台如 Cursor、Claude Code、ChatGPT 等扩展参考思路见 [新平台接入标准工作流](docs/new-platform-onboarding.md)），并保留异步云盘门铃与只读知识包作为兜底备选；**不必全装，按需启用任意两端即可工作**。
+**Unified Governance, Layered Rule Sync, and Cross-Platform Live-Window Collaboration for Multi-AI Workflows**
 
-> 跨 Agent 互联与规则同步社区已有不少优秀开源先例（如 [cospan](https://github.com/keli-wen/cospan)、[dsh-baton](https://github.com/JialaoLiu/dsh-baton)、[rulesync](https://github.com/dyoshikawa/rulesync) 等）。本套件聚焦“把日常桌面上已经开着的异构窗口＋云端网页 AI 管在同一套规则与防误投秩序下”，不虚构对比定论，所有机制均有离线自动化测试与实机验证依据。
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](VERSION)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
+[![Node.js](https://img.shields.io/badge/node.js-20%2B%20(optional)-339933.svg)](tools/local_mcp_bridge/README.md)
+[![Dependencies](https://img.shields.io/badge/core%20dependencies-zero-brightgreen.svg)](pyproject.toml)
+
+**English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
+
+</div>
 
 ---
 
-## 快速开始（3 分钟立起 Hub 核心区）
+## Overview
 
-使用 Python 3.10+（核心模块纯标准库、零第三方依赖；本地 MCP 桥接需要 Node.js 20+）：
+`multi-ai-collab-kit` is a local-first toolkit for organizing, governing, and connecting multiple heterogeneous AI assistants running across desktop apps, editors, and web browsers. It unifies two core layers in a single repository:
+
+1. **Hub Governance & Layered Rule Synchronization (MAR Engine)** — Absorbs and supersedes the former standalone [`multi-ai-rules`](https://github.com/nisekoe/multi-ai-rules) repository. Keeps always-loaded core instructions compact, moves scenario-specific procedures into on-demand packs, tracks rule versions with handshake checks, and enables snapshot-backed, rollback-capable cross-agent edits with protected identity blocks.
+2. **Cross-Platform Live-Window & Cloud Web AI Interconnection** — Routes structured messages across already-open AI sessions without blind window guessing, backed by a local visual picker card, `ORIGIN` trust boundaries, four-state evidence receipts, and a real-time browser bridge + local MCP gateway for cloud web AI.
+
+> **Scope & Prior Art**: Excellent open-source projects already explore cross-agent messaging and rule sync (such as [cospan](https://github.com/keli-wen/cospan), [dsh-baton](https://github.com/JialaoLiu/dsh-baton), and [rulesync](https://github.com/dyoshikawa/rulesync)). This kit focuses specifically on governing **live desktop windows and cloud web AI sessions** under one verifiable set of rules and delivery gates, with zero third-party runtime dependencies in its core.
+
+---
+
+## Why This Exists
+
+When running multiple AI assistants side by side across different platforms, four operational failure modes quickly emerge:
+
+- **Prompt Bloat & Rule Drift**: Copying thousands of words into each client's system prompt wastes context every turn and causes stale rules to linger across platforms.
+- **Cross-Window Misdelivery**: Sending tasks across multiple open sessions without explicit target verification leads to messages landing in archived, protected, or wrong project windows.
+- **Unbounded Peer Trust**: Without an explicit provenance boundary, one AI assistant's message can be misinterpreted by another as human approval for destructive or irreversible actions.
+- **Disconnected Cloud Web AI**: Web-only AI sessions remain isolated from local files and desktop teammates unless bridged safely without fragile screen-scraping or clipboard hijacking.
+
+---
+
+## Architecture at a Glance
+
+```mermaid
+flowchart TB
+    User["Human Owner (Final Authority for Irreversible Actions)"]
+    Hub["Shared Hub Root (MAR Core + On-Demand Packs + Role Cards)"]
+    Facade["Unified Facade (tools/collab_send.py + ORIGIN Envelope)"]
+    Gate["Delivery Gate & Visual Picker (card_service.py + receipt_tri.py)"]
+
+    User --> Hub
+    User --> Gate
+    Hub --> Facade
+    Facade --> Gate
+
+    Gate --> DSH["DSH Desktop (Harbor Plugin)"]
+    Gate --> AG["Antigravity (Direct Local LS)"]
+    Gate --> Codex["Codex Desktop (Queue / Direct)"]
+    Gate --> WebAI["Web Gemini (Browser Bridge + Local Super-MCP)"]
+```
+
+---
+
+## Core Capabilities
+
+### 1. Hub Bootstrap & MAR Layered Rule Engine
+- **Compact Core + On-Demand Packs** (`tools/mar.py`, `tools/mar_core.py`, `templates/hub_mar/`): Keep always-injected rules concise while loading `delivery`, `closeout`, and `lookup` packs only when needed.
+- **Version Handshake & Net Delta**: `mar bump` computes slice-level diffs across versions; `mar check` validates the caller's rule version, auto-fixes migrated paths/flags when safe, and delivers net diffs on substantive rule changes.
+- **Safe Cross-Agent Edits**: `mar patch` enforces `<!-- PROTECTED:BEGIN --> ... <!-- PROTECTED:END -->` identity locks, saves pre/post snapshots, logs an append-only journal, and supports one-command `mar rollback`.
+- **AI-Assisted Onboarding**: `init_hub.py --profile full` drops an `AI-BOOTSTRAP.md` guide so your primary AI assistant can audit your local environment in read-only mode before proposing a setup or migration plan.
+
+### 2. Standardized 7-Step Platform Onboarding
+- Run `tools/onboard_platform.py` to scaffold an isolated workspace (`roles/<id>/workspace/{notes,review,draft,outbox_msgs}`), a protected role card (`profile.md`), `mar/local/hosts.json` registration, and a first-handshake checklist in one command.
+- See [New Platform Onboarding Workflow (ZH)](docs/new-platform-onboarding.md).
+
+### 3. Thin Unified Facade + Independent Platform Adapters
+- `tools/collab_send.py` provides a single routing entry point with idempotent `ORIGIN` headers, `--file` payload support, and `--dry-run` previews, while delegating to independent platform adapters so you only install what you use.
+- Verified end-to-end across four heterogeneous platforms, with asynchronous cloud-drive + email doorbell (`tools/remote_bridge.py`, `tools/remote_doorbell.py`) and deterministic read-only context packs (`tools/context_pack.py`) as optional fallbacks.
+
+### 4. Real-Time Cloud Web AI Bridge
+- **Local Super-MCP (`tools/local_mcp_bridge/`)**: Zero-dependency Node.js Streamable HTTP + OAuth 2.1 (PKCE `S256`) local server with Cloudflare Tunnel / self-hosted Cloudflare Worker WebSocket reverse proxy, path allowlisting, pre-write snapshots, and soft-delete trash.
+- **Browser Bridge Extension & Queue (`extensions/web-ai-bridge/`, `tools/browser_bridge_server.py`, `tools/browser_bridge_cli.py`)**: DOM-native messaging without OCR or clipboard hijacking, dual guardrails against accidental new chats, permanent conversation catalog, 1:1 transcript archiving, and human-in-the-loop tool confirmation.
+- **Optional Windows Second Interactive Desktop (`extras/second-desktop/`)**: Not required for standard usage (a background browser window on a single desktop works out of the box); provided as transparent PowerShell scripts and troubleshooting guides for users wanting OS-level session isolation.
+
+### 5. ORIGIN Trust Boundary, Visual Picker & Four-State Receipts
+- Every cross-agent message carries `[ORIGIN peer_agent=... | trust=peer_only | no_irreversible_approval]` so peer messages never authorize deletion, public publishing, spending, or irreversible changes.
+- `tools/card_service.py` + `tools/service_ensure.py` provide a local visual window picker with self-healing startup.
+- `tools/receipt_tri.py` classifies every delivery strictly by persisted evidence (`refused`, `queued`, `consumed`, `unknown`) rather than treating exit code `0` as delivery.
+
+---
+
+## Supported Platforms
+
+| Platform | Transport / Integration | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| **DSH Desktop** | `plugins/dsh-plugin-harbor/` + `tools/reach_dsh.py` | Verified | Supports session identity, window picker, and one-click new window |
+| **Antigravity** | `tools/antigravity_direct.py` + `tools/antigravity_adapter.py` | Verified | Pure Python stdlib local Language Server connection |
+| **Codex Desktop** | `tools/send_codex.py` + `tools/codex_direct.py` + `tools/reach_gpt.py` | Verified | Default `queue` mode with desktop wake-up and draft fallback |
+| **Web Gemini** | `extensions/web-ai-bridge/` + `tools/local_mcp_bridge/` | Verified | Real-time browser queue + local MCP with human tool approval |
+| **Cursor / Claude Code / ChatGPT** | Reference onboarding workflow + async bridge fallback | Extensible | No built-in direct adapter yet; see onboarding guide |
+
+---
+
+## Quick Start
+
+Requires **Python 3.10+** (zero third-party dependencies for the core). **Node.js 20+** is only needed if you enable the local Super-MCP server or the DSH Harbor plugin.
 
 ```bash
-# 1. 跑全量离线自检（零触碰真实工作区）
+# 1. Run the isolated offline test suite (never touches real workspaces)
 python run_tests.py
 
-# 2. 一键初始化完整 Hub 核心区（含 MAR 规则库、历史区、角色区、共享账本与 AI 开机引导）
-python init_hub.py ./my-hub --profile full --owner "你的称呼"
+# 2. Initialize a complete Hub with MAR rules, role directories, and AI-BOOTSTRAP.md
+python init_hub.py ./my-hub --profile full --owner "YourName"
 
-# 3. 验证 MAR 规则同步与通道配置
+# 3. Verify MAR rule sync, channel configuration, and available platforms
 python tools/mar.py --root ./my-hub/mar status
 python tools/mar.py --root ./my-hub/mar sync --write
 python tools/channel_params.py
+python tools/collab_send.py --list-platforms
 ```
 
-随后打开你平时最顺手的主力 AI 助手，把下面这句话复制发给它，让它结合你电脑的真实环境完成**从零搭建**或**存量资料迁移**：
+To install CLI entry points (`mack-init-hub`, `mack-init-rules`, `mack-mar`, `mack-onboard`, `mack-send`, `mack-browser-bridge`, `mack-browser-send`) inside a virtual environment:
 
-```text
-请先阅读 ./my-hub/AI-BOOTSTRAP.md，先只读盘点我目前的工具、旧笔记/历史资料和正在使用的 AI 客户端，给出「从零搭建」或「存量迁移」的定制方案，经我确认后再动手落盘。
+```bash
+python -m pip install .
 ```
 
-> 若只需轻量化跨窗传话工作根（不启用完整 MAR 目录），仍可用 `python init_hub.py ./my-hub`（默认 `--profile minimal`，向后 100% 兼容）。
->
-> **两种分发成品覆盖面**：
-> - **Python wheel（`python -m pip install .`）**：包含核心 Python CLI（`mack-init-hub`、`mack-mar`、`mack-onboard`、`mack-send`、`mack-browser-bridge`、`mack-browser-send`）及内置 Hub/MAR 模板；
-> - **完整源码包（`kit-1.1.0.zip` / `git clone`）**：在 Python CLI 之外，完整包含 Node.js Super-MCP（`tools/local_mcp_bridge/`）、Chrome/Edge 扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）与 Windows 第二桌面脚本（`extras/second-desktop/`）。
+> **Distribution Coverage**: The Python wheel installs the core Python CLIs and built-in Hub/MAR templates. To also use the Node.js local Super-MCP (`tools/local_mcp_bridge/`), browser extension (`extensions/web-ai-bridge/`), DSH Harbor plugin (`plugins/dsh-plugin-harbor/`), or Windows second-desktop scripts (`extras/second-desktop/`), clone this repository or download the full release archive (`kit-1.1.0.zip`).
+
+Once initialized, hand `./my-hub/AI-BOOTSTRAP.md` to your primary AI assistant so it can inspect your existing setup read-only and propose a tailored plan before writing files.
 
 ---
 
-## 一、v1.1.0 五大核心能力
+## Repository Layout
 
-### 1. Hub 核心区一键部署 ＋ AI 引导搭建/迁移（整合原 `multi-ai-rules`）
-- 内置完整 **MAR 规则同步引擎**（`tools/mar.py` + `tools/mar_core.py` + `bin/mar.cmd`）：常驻核心规矩压在千字以内，其余拆成按需读取的场景包（投递/收工/查找）；改一处 `mar bump` 自动生成净差异，`mar sync --write` 一键同步全队；AI 互改规则/角色卡经 `mar patch`（锁死 `PROTECTED` 身份段、写前快照、`mar rollback` 一键撤回）；`mar scan` / `mar find` 统一索引历史库与工具库。
-- 随根目录自动落地 `AI-BOOTSTRAP.md`，教你的 AI 助手先只读盘点再按你的实际情况定制落地，详见 [Hub 部署与迁移指南](docs/hub-bootstrap-and-migration.md)。
-
-### 2. 纳入新平台的标准 7 步工作流
-- 提供一键脚手架 **`tools/onboard_platform.py`**，一条命令为新接入的 AI 平台建独立平行工作区（`roles/<id>/workspace/{notes,review,draft,outbox_msgs}`）、带 `PROTECTED` 保护段与 `MAR` 注入槽的角色卡（`profile.md`）、自动登记 `mar/local/hosts.json` 并生成首次握手验收清单：
-  ```bash
-  python tools/onboard_platform.py --root ./my-hub --agent web_reviewer --platform web-ai --display-name "云端审校助手"
-  ```
-- 完整 7 步 SOP 与 4 类平台对照见 [新平台接入标准工作流](docs/new-platform-onboarding.md)。
-
-### 3. 「薄统一门面 ＋ 独立平台适配器」跨平台互联与完整备选矩阵
-- **架构定案**：不把五类异构协议硬揉成大单体，而是新增薄统一门面 **`tools/collab_send.py`** 统一路由、幂等 `ORIGIN` 名牌、`--file` 长正文与 `--dry-run` 预览，底层保留独立、可按需安装且原样透传退出码与证据回执的成熟适配器（旧脚本 100% 保留兼容）：
-  ```bash
-  python tools/collab_send.py --list-platforms
-  python tools/collab_send.py --to codex --new --cwd ./my-project --from-agent planner --file msg.md --dry-run
-  python tools/collab_send.py --to browser --new --allow-new --task-id T01 --from-agent planner --file msg.md --wait 25
-  python tools/collab_send.py --to browser --title "架构讨论" --from-agent planner --file msg.md --wait 25
-  ```
-- 详尽的架构评判与全平台主备方案（含 Codex `queue` vs `sync`、`codex_direct` vs `codex_draft`、Windows 关 UAC 降权 Medium 令牌、`socket directory is not private`、interrupted turn 等全量特例）见 [跨平台互联架构与备选方案手册](docs/platform-interconnect-architecture.md) 与 [Codex 投递方式](docs/codex-delivery.md)。
-
-### 4. 云端网页 AI 实时打通套件（Super-MCP ＋ 浏览器桥接 ＋ Windows 第二桌面）
-- **本地 Super-MCP（`tools/local_mcp_bridge/`）**：纯 Node.js（零 npm 依赖）Streamable HTTP + OAuth 2.1（PKCE `S256`）本地服务 ＋ Cloudflare Tunnel / 自托管 Cloudflare Worker WebSocket 反向代理；内置 14 项安全加固（库外密钥隔离、默认白名单目录、写前快照、软删除回收站、本地控制台公网隔离、可吊销独立客户端 Token），详见 [local_mcp_bridge/README.md](tools/local_mcp_bridge/README.md)。**稳定域名备注**：长期对接网页版 Gemini 与扩展协作需要固定不变的 HTTPS 域名，首选免费 Cloudflare Worker（`*.workers.dev`，零域名费且永久固定）或自有域名 Named Tunnel；临时 `trycloudflare.com` Quick Tunnel 重启即换址，仅适合首次尝鲜。
-- **浏览器桥接扩展＋本地队列（`tools/browser_bridge_server.py` + `tools/browser_bridge_cli.py` + `tools/browser_transcript_store.py` + `extensions/web-ai-bridge/`）**：零视觉识图、零抢剪贴板，支持**防误建新对话双层护栏**（`--new` 必须显式 `--allow-new`/`--confirmed-by` 且与 `--url`/`--title`/已绑定 `--task-id` 互斥）、**跨标签与侧边栏云端对话自动发现（`--tabs`）＋永久对话链接库（`catalog.json` / `--catalog` / `--title` 唯一命中定位，0 或 ≥2 命中严禁猜测）**、向上语义 DOM 自检（模式/模型/MCP `@` 芯片不达标直接拒发）、保信封头正文单行压缩（`--keep-lines` 可选，扩展侧逐行安全写入 Quill 防丢行）、`task_id ↔ 永久网址` 自动绑定、`target_required` 防盲投、只读 `--read` / `--inspect`、远程热重载 `--reload-ext`；内置 **1:1 实时对话留档 ＋ 后台非打扰按需/批量补档（`--archive` / `--archive-missing`，后台非激活标签页温和上滚拉档并自动关闭、忙态自动避让）** 与只读排障遥测（`live_state.json` + 独占 `.md` + `raw/*.jsonl`，强制令牌校验），工具授权保持人工确认；**单桌面后台常驻 Chrome/Edge 已实测跑通**（窗口被遮挡可通、最小化不可通）。
-- **Windows 第二交互桌面（`extras/second-desktop/`，进阶可选）**：**普通用户无需安装**（单桌面后台浏览器已可直接跑通）；仅适合有重度环境隔离需求或后续桌面级自动化的进阶玩家。利用独立纯净本地账户＋本机回环 `127.0.0.2` RDP 会话，把云端浏览器隔离在后台第二桌面，借助 Windows `127.0.0.1` 跨会话共享实现完全物理级隔离；本仓**不内置第三方二进制**，提供透明 PowerShell 账户/家庭版组策略/体检脚本、详细 AI 可执行排坑指南，以及上游开源多会话工具与可选 Sunshine 串流仓库导航。
-- 全链路总览见 [云端网页 AI 实时打通全案](docs/cloud-ai-realtime-bridge.md)。
-
-### 5. ORIGIN 信任边界、可视化选窗与四态证据回执
-- 跨窗消息首行统一带 `[ORIGIN peer_agent=... | trust=peer_only | no_irreversible_approval]`，明确同僚 AI 绝不替人类批准删除、外发、推送、付费等不可逆操作；
-- 选窗卡片服务 `tools/card_service.py` ＋ `tools/service_ensure.py` 自愈底座防止多窗盲猜串台；
-- 四态回执 `receipt_tri.py`（`refused / queued / consumed / unknown`）只认落盘证据，不把退出码 0 冒充送达。
-
----
-
-## 二、仓库目录一览
-
-| 目录 / 文件 | 用途 |
+| Path | Purpose |
 | :--- | :--- |
-| `init_hub.py` / `tools/paths.py` / `tools/safe_write.py` | 工作根与完整 Hub 核心区初始化（`--profile minimal\|full`）、零硬编码寻根、库外凭据隔离与原子安全写 |
-| `tools/mar.py` / `tools/mar_core.py` / `bin/mar.cmd` / `templates/hub_mar/` | 整合版 MAR 分层规则引擎（千字核心、场景包、版本握手、防损毁互改、快照回滚、扫描检索） |
-| `tools/onboard_platform.py` / `templates/AI-BOOTSTRAP.md` / `templates/role-profile.example.md` | 新平台标准 7 步接入脚手架、AI 开机引导手册与受保护角色卡模板 |
-| `tools/collab_send.py` | 五端跨平台统一投递门面（薄路由层，底层委托各平台适配器） |
-| `tools/browser_bridge_server.py` / `tools/browser_bridge_cli.py` / `extensions/web-ai-bridge/` | 云端网页 AI 浏览器桥接本地队列服务、CLI 与脱敏 MV3 扩展 |
-| `tools/local_mcp_bridge/` | 脱敏参数化本地 Super-MCP 服务（Node.js 零依赖）＋ Cloudflare Worker WS 反向代理 |
-| `extras/second-desktop/` | Windows 第二交互桌面配置/体检 PowerShell 脚本、`.rdp` 与 Sunshine 守护模板及完整排坑指南 |
-| `tools/codex_direct.py` / `tools/send_codex.py` / `tools/reach_gpt.py` / `tools/codex_draft.py` | Codex 新建直投、选窗统一入口、默认 `queue` 投递与唤醒、UAC 降权与草稿备用 |
-| `tools/antigravity_direct.py` / `tools/antigravity_adapter.py` | Antigravity 纯标准库本机 LS 直连与身份/忙检/投递核验适配器 |
-| `tools/reach_dsh.py` / `tools/channel_params.py` / `tools/dsh_draft.py` / `plugins/dsh-plugin-harbor/` | DSH 桌面端 Harbor 桥接、一键建窗与会话身份识别 |
-| `tools/card_service.py` / `tools/ask_card.py` / `tools/service_ensure.py` / `tools/picker.py` | 本机可视化选窗卡片服务、统一候选聚合与轻量服务自愈 |
-| `tools/remote_bridge.py` / `tools/smtp_bell.py` / `tools/remote_doorbell.py` / `tools/context_pack.py` | 异步远端云盘＋邮件门铃备选通道、反向弹卡唤醒与确定性只读知识包 |
-| `docs/` | 完整专题文档（Hub 部署迁移、新平台 SOP、架构评判与备选矩阵、云端实时桥接、MAR 设计、投递闸等） |
-| `tests/` / `run_tests.py` | 全量离线隔离自动化测试套件 |
+| `init_hub.py`, `tools/paths.py`, `tools/safe_write.py` | Hub initialization (`minimal` / `full`), zero-hardcode root resolution, externalized secrets, atomic safe writes |
+| `tools/mar.py`, `tools/mar_core.py`, `bin/`, `templates/hub_mar/` | Layered rule engine (MAR): core + packs, version handshake, protected patches, snapshot rollback, catalog search |
+| `tools/onboard_platform.py`, `templates/AI-BOOTSTRAP.md` | 7-step platform onboarding scaffolder, AI bootstrap guide, and role card template |
+| `tools/collab_send.py` | Unified cross-platform routing facade |
+| `tools/card_service.py`, `tools/ask_card.py`, `tools/picker.py`, `tools/service_ensure.py` | Visual window picker service, candidate aggregation, and service self-healing |
+| `tools/browser_bridge_*.py`, `extensions/web-ai-bridge/` | Cloud web AI browser bridge queue server, CLI, transcript store, and MV3 extension |
+| `tools/local_mcp_bridge/` | Zero-dependency Node.js local Super-MCP server + Cloudflare Worker WS proxy |
+| `tools/codex_*.py`, `tools/send_codex.py`, `tools/reach_gpt.py` | Codex Desktop direct/queue delivery, picker adapter, and draft fallback |
+| `tools/antigravity_*.py` | Antigravity direct local Language Server transport and delivery gate |
+| `tools/reach_dsh.py`, `tools/channel_params.py`, `plugins/dsh-plugin-harbor/` | DSH Desktop Harbor plugin and session management |
+| `tools/remote_bridge.py`, `tools/remote_doorbell.py`, `tools/context_pack.py` | Optional async cloud-drive + email doorbell and read-only context packs |
+| `extras/second-desktop/` | Optional Windows second interactive desktop scripts and troubleshooting guides |
+| `docs/`, `docs/en/` | Architecture, setup, governance, and sanitization documentation (EN & ZH) |
+| `tests/`, `run_tests.py` | Isolated offline test suite (203 unit tests + 8 standalone script suites) |
 
 ---
 
-## 三、诚实边界与脱敏承诺
+## Documentation
 
-1. **需自备宿主客户端与账号**：本仓库只提供本地治理脚本、桥接工具、插件/扩展源码与配置模板，不含大模型账号或 API Key（详见 [SETUP.md](SETUP.md)）。
-2. **安全边界声明**：本地 MCP 的路径白名单与命令拦截属于面向个人自托管的**防误操作护栏**，不是操作系统级多租户沙箱；公开版默认关闭全盘访问（`allowAllLocalDrives: false`）与旧主令牌（`allowLegacyMasterToken: false`）。
-3. **零隐私脱敏硬门**：全仓零个人信息、零真实本机用户名/盘符路径、零真实凭据与内部昵称，详见 [SANITIZATION.md](SANITIZATION.md)。
+| Topic | English | 简体中文 |
+| :--- | :--- | :--- |
+| **Environment Setup & Env Vars** | [docs/en/SETUP.md](docs/en/SETUP.md) | [SETUP.md](SETUP.md) |
+| **Governance, Gates & Receipts** | [docs/en/GOVERNANCE.md](docs/en/GOVERNANCE.md) | [GOVERNANCE.md](GOVERNANCE.md) |
+| **Sanitization & Release Privacy Gate** | [docs/en/SANITIZATION.md](docs/en/SANITIZATION.md) | [SANITIZATION.md](SANITIZATION.md) |
+| **Contributing Guide** | [CONTRIBUTING.md](CONTRIBUTING.md) | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| **Security Policy** | [SECURITY.md](SECURITY.md) | [SECURITY.md](SECURITY.md) |
+| **Deep-Dive Technical Docs** | — | [docs/hub-bootstrap-and-migration.md](docs/hub-bootstrap-and-migration.md), [docs/platform-interconnect-architecture.md](docs/platform-interconnect-architecture.md), [docs/cloud-ai-realtime-bridge.md](docs/cloud-ai-realtime-bridge.md), [docs/mar-design.md](docs/mar-design.md) |
 
-## 许可
+---
 
-MIT。详见 [LICENSE](LICENSE)。（`extras/second-desktop/` 文档所引用的第三方上游工具如 SuperRDP2、RDP Wrapper、Sunshine、Moonlight 均归各自原作者所有，按各自开源协议使用。）
+## Security, Privacy & Honest Boundaries
+
+1. **Bring Your Own Clients & Accounts**: This repository ships local governance scripts, bridge tools, plugins, extensions, and templates only. No model accounts or API keys are included.
+2. **Self-Hosted Guardrails, Not Multi-Tenant Isolation**: Local MCP path allowlists and command filters are designed as guardrails against accidental mistakes in personal self-hosted environments—not OS-level multi-tenant sandboxes. Public defaults disable full-drive access (`allowAllLocalDrives: false`) and legacy master tokens (`allowLegacyMasterToken: false`). See [SECURITY.md](SECURITY.md).
+3. **Automated Release Privacy Gate**: Every release passes both filename denylists and line-by-line regex content scanning (`python tools/make_release.py --check-only`) to prevent accidental leakage of credentials, personal paths, or private identifiers.
+
+---
+
+## License
+
+MIT License. See [LICENSE](LICENSE). Third-party upstream tools referenced in `extras/second-desktop/` documentation remain governed by their respective licenses.

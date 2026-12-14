@@ -1,5 +1,7 @@
 # 脱敏说明（SANITIZATION）
 
+> **语言 / Language**：**简体中文** | [English](docs/en/SANITIZATION.md)
+
 本仓库是「本地多 AI 跨平台活窗协作」的**通用最小核心工具与配置模板**公开包，发布前经过脱敏与隐私硬门自动化审查。
 
 ## 一、包含什么
