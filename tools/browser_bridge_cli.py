@@ -267,7 +267,7 @@ def resolve_by_title(
 def build_send_payload(args, cfg: dict) -> tuple[int, dict]:
     raw_text = ""
     if args.file:
-        raw_text = Path(args.file).read_text(encoding="utf-8")
+        raw_text = Path(args.file).read_text(encoding="utf-8-sig")
     elif args.text:
         raw_text = args.text
     raw_text = raw_text.strip()
@@ -506,7 +506,7 @@ def main(argv=None) -> int:
                 "interval": max(1.0, float(args.interval)),
             }, ensure_ascii=False, indent=2))
             return 0
-        _fetch_live_tabs(
+        rc_tabs, msg_tabs = _fetch_live_tabs(
             base,
             token=token,
             sender=args.sender or "cli",
@@ -514,6 +514,14 @@ def main(argv=None) -> int:
             scroll_rounds=args.scroll_sidebar,
             wait_sec=18.0,
         )
+        if rc_tabs != 0:
+            print(json.dumps({
+                "ok": False,
+                "error": "extension_offline_or_tabs_failed",
+                "detail": "无法刷新浏览器标签页（扩展离线或未响应），已中止批量补档以避免逐条超时",
+                "tabs_result": msg_tabs,
+            }, ensure_ascii=False, indent=2))
+            return 1
         try:
             ls = _get_json(base, "/live-state", token=token)
             if ls.get("streaming") or ls.get("approval_active"):

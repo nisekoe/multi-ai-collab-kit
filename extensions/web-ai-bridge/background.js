@@ -54,7 +54,7 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 function setupAlarm() {
-  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.1 });
+  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -71,6 +71,11 @@ function extractConvId(url) {
   if (!url) return "";
   const m = url.match(/gemini\.google\.com\/(?:u\/\d+\/)?app\/([a-zA-Z0-9_-]+)/);
   return m ? m[1] : "";
+}
+
+function isBlankNewChatUrl(url) {
+  if (!url) return false;
+  return /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/?(?:[?#].*)?$/i.test(String(url).trim());
 }
 
 async function waitForTabComplete(tabId, timeoutMs = 20000, expectNav = false) {
@@ -179,7 +184,7 @@ async function findOrOpenTargetTab(targetUrl, isNewChat = false) {
     for (const t of normalTabs) {
       const st = await probeTabBusyState(t);
       if (!st.isStreaming && !st.hasDraft) {
-        if (!extractConvId(t.url)) {
+        if (isBlankNewChatUrl(t.url)) {
           await chrome.tabs.update(t.id, { active: true });
           return t;
         }
@@ -190,7 +195,7 @@ async function findOrOpenTargetTab(targetUrl, isNewChat = false) {
     // 2) 若无普通窗、只有独立应用窗，且独立窗当前停在空白 /app 首页且无草稿，才温和复用
     if (normalWindowId === null) {
       for (const t of appTabs) {
-        if (!extractConvId(t.url)) {
+        if (isBlankNewChatUrl(t.url)) {
           const st = await probeTabBusyState(t);
           if (!st.isStreaming && !st.hasDraft) {
             await chrome.tabs.update(t.id, { active: true });
@@ -223,7 +228,7 @@ async function findOrOpenTargetTab(targetUrl, isNewChat = false) {
     }
     if (normalWindowId === null) {
       for (const t of appTabs) {
-        if (!extractConvId(t.url)) {
+        if (isBlankNewChatUrl(t.url)) {
           const st = await probeTabBusyState(t);
           if (!st.isStreaming && !st.hasDraft) {
             await chrome.tabs.update(t.id, { url: targetUrl, active: true });
@@ -325,9 +330,16 @@ async function pollOnce() {
     const msg = data.message;
     if (!msg) return;
 
+    let msgAcked = false;
+    const ackOnce = async (...args) => {
+      msgAcked = true;
+      return await ackMessage(...args);
+    };
+
+    try {
     const action = msg.action || "send";
     if (action === "reload") {
-      await ackMessage(base, token, msg.msg_id, true, `reloading_from_${EXT_VERSION}`, false, "");
+      await ackOnce(base, token, msg.msg_id, true, `reloading_from_${EXT_VERSION}`, false, "");
       await new Promise((r) => setTimeout(r, 250));
       chrome.runtime.reload();
       return;
@@ -381,7 +393,7 @@ async function pollOnce() {
         } catch (_) {}
       }
       const activeTab = tabsOut.find((t) => t.active) || tabsOut[0] || null;
-      await ackMessage(base, token, msg.msg_id, true, "tabs_ok", false, activeTab ? activeTab.url : "", {
+      await ackOnce(base, token, msg.msg_id, true, "tabs_ok", false, activeTab ? activeTab.url : "", {
         tabs: tabsOut,
         sidebar_chats: sidebarChats,
         active_conv_id: activeTab ? activeTab.conv_id : "",
@@ -392,7 +404,7 @@ async function pollOnce() {
     if (action === "archive") {
       const targetId = extractConvId(msg.conversation_url);
       if (!targetId) {
-        await ackMessage(base, token, msg.msg_id, false, "no_target_conversation", false, "");
+        await ackOnce(base, token, msg.msg_id, false, "no_target_conversation", false, "");
         return;
       }
       const canonical = `https://gemini.google.com/app/${targetId}`;
@@ -412,9 +424,9 @@ async function pollOnce() {
         });
         const ok = Boolean(res && res.ok);
         const detail = (res && res.detail) || (ok ? "archive_ok" : "archive_failed");
-        await ackMessage(base, token, msg.msg_id, ok, detail, false, canonical, (res && res.data) || null);
+        await ackOnce(base, token, msg.msg_id, ok, detail, false, canonical, (res && res.data) || null);
       } catch (err) {
-        await ackMessage(base, token, msg.msg_id, false, `archive_exception: ${String(err)}`, false, canonical);
+        await ackOnce(base, token, msg.msg_id, false, `archive_exception: ${String(err)}`, false, canonical);
       } finally {
         if (tempTabId !== null) {
           try {
@@ -428,7 +440,7 @@ async function pollOnce() {
     const isNewChat = Boolean(msg.new_chat);
     const tab = await findOrOpenTargetTab(msg.conversation_url, isNewChat);
     if (!tab) {
-      await ackMessage(base, token, msg.msg_id, false, "未找到已打开的 Gemini 标签页，且未提供 conversation_url", false);
+      await ackOnce(base, token, msg.msg_id, false, "未找到已打开的 Gemini 标签页，且未提供 conversation_url", false);
       await chrome.storage.local.set({ lastStatus: `失败(${new Date().toLocaleTimeString()}): 无目标标签页` });
       return;
     }
@@ -445,13 +457,13 @@ async function pollOnce() {
       });
       const ok = Boolean(res && res.ok);
       const detail = (res && res.detail) || (ok ? "inspect_ok" : "inspect_failed");
-      await ackMessage(base, token, msg.msg_id, ok, detail, false, tab.url || "", (res && res.data) || null);
+      await ackOnce(base, token, msg.msg_id, ok, detail, false, tab.url || "", (res && res.data) || null);
       return;
     }
 
     if (action === "read") {
       if (!extractConvId(tab.url)) {
-        await ackMessage(base, token, msg.msg_id, false, "no_target_conversation", false, tab.url || "", {
+        await ackOnce(base, token, msg.msg_id, false, "no_target_conversation", false, tab.url || "", {
           url: tab.url || "",
           conv_id: "",
           count: 0,
@@ -461,7 +473,7 @@ async function pollOnce() {
       const res = await sendToTab(tab.id, { type: "READ_WEB_AI_TRANSCRIPT", turns: Number(msg.turns || 4) });
       const ok = Boolean(res && res.ok);
       const detail = (res && res.detail) || (ok ? "read_ok" : "read_failed");
-      await ackMessage(base, token, msg.msg_id, ok, detail, false, tab.url || "", (res && res.data) || null);
+      await ackOnce(base, token, msg.msg_id, ok, detail, false, tab.url || "", (res && res.data) || null);
       return;
     }
 
@@ -492,10 +504,21 @@ async function pollOnce() {
     }
     const extraOut = { ...((res && res.debug) || {}), mcp_selected: Boolean(res && res.mcpSelected) };
     if (finalTitle) extraOut.title = finalTitle;
-    await ackMessage(base, token, msg.msg_id, ok, detail, retry, finalUrl, extraOut);
+    await ackOnce(base, token, msg.msg_id, ok, detail, retry, finalUrl, extraOut);
     await chrome.storage.local.set({
       lastStatus: `${ok ? "已发送" : "失败"}(${new Date().toLocaleTimeString()}): ${detail}`,
     });
+    } catch (taskErr) {
+      const errDetail = `ext_task_exception: ${taskErr && taskErr.message ? taskErr.message : String(taskErr)}`;
+      if (!msgAcked && msg && msg.msg_id) {
+        await ackOnce(base, token, msg.msg_id, false, errDetail, false, msg.conversation_url || "");
+      }
+      try {
+        await chrome.storage.local.set({
+          lastStatus: `异常(${new Date().toLocaleTimeString()}): ${errDetail}`,
+        });
+      } catch (_) {}
+    }
   } catch (_err) {
     // Bridge offline; stay quiet
   } finally {
