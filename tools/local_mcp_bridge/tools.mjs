@@ -698,6 +698,21 @@ export function checkShellSafety(command) {
 
 // ---------------- Subprocess Helpers ----------------
 
+function killProcessTree(child) {
+  if (!child) return;
+  const pid = child.pid;
+  if (IS_WIN && pid) {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.unref();
+    } catch {}
+  }
+  try { child.kill(); } catch {}
+}
+
 function runProcess(exe, args, { cwd, stdinText, timeoutMs = 45000, env } = {}) {
   return new Promise((resolve) => {
     const t0 = Date.now();
@@ -712,7 +727,7 @@ function runProcess(exe, args, { cwd, stdinText, timeoutMs = 45000, env } = {}) 
     const cap = 200_000;
     const timer = setTimeout(() => {
       killed = true;
-      try { child.kill(); } catch {}
+      killProcessTree(child);
     }, Math.min(Math.max(Number(timeoutMs) || 45000, 1000), 120_000));
 
     child.stdout.on("data", (d) => { if (stdout.length < cap) stdout += d.toString("utf8"); });
@@ -1234,7 +1249,7 @@ export async function executeTool(tool, args = {}, cfg) {
         }
         return next;
       });
-      const res = await runAgyFast("search", { cwd, queries: sanitizedQueries, maxChars: args.maxChars || 8500 }, cwd, cfg.fastCliPath);
+      const res = await runAgyFast("search", { cwd, queries: sanitizedQueries, maxChars: args.maxChars || 8500 }, cwd, 45000, cfg.fastCliPath);
       audit({ tool, cwd, queries: queries.length, code: res.code, ms: Date.now() - t0 });
       if (res.code !== 0) return { ok: false, error: "search_failed", message: (res.stderr || res.stdout).trim() };
       return { ok: true, result: res.stdout };
@@ -1245,7 +1260,7 @@ export async function executeTool(tool, args = {}, cfg) {
       const rawPaths = Array.isArray(args.paths) ? args.paths.slice(0, 20) : [];
       if (!rawPaths.length) return { ok: false, error: "empty_paths", message: "paths 不能为空" };
       const safePaths = rawPaths.map((p) => resolveSafePath(path.isAbsolute(p) ? p : path.resolve(cwd, p), false, cfg));
-      const res = await runAgyFast("outline", { cwd, paths: safePaths, maxChars: args.maxChars || 8500 }, cwd, cfg.fastCliPath);
+      const res = await runAgyFast("outline", { cwd, paths: safePaths, maxChars: args.maxChars || 8500 }, cwd, 45000, cfg.fastCliPath);
       audit({ tool, cwd, count: safePaths.length, code: res.code, ms: Date.now() - t0 });
       if (res.code !== 0) return { ok: false, error: "outline_failed", message: (res.stderr || res.stdout).trim() };
       return { ok: true, result: res.stdout };
@@ -1434,7 +1449,7 @@ export async function executeTool(tool, args = {}, cfg) {
       const j = bgJobs.get(String(args.job_id || ""));
       if (!j) return { ok: false, error: "not_found", message: "未找到对应后台任务" };
       if (action === "kill") {
-        try { j.child.kill(); } catch {}
+        killProcessTree(j.child);
         j.status = "killed";
         j.endedAt = nowIso();
         return { ok: true, result: { job_id: j.id, status: "killed" } };

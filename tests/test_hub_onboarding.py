@@ -404,6 +404,14 @@ try {
   assert.equal(Object.keys(afterEvict).length, 128);
   assert.ok(afterEvict[sidB], "recently active old session must be preserved");
   assert.equal(Boolean(afterEvict["mcp-stale-victim-0001"]), false, "least recently active session must be evicted");
+
+  // 6e2. 并发多次 POST /mcp 不会因 Windows sessions.json 读写竞争报错或清空会话表
+  const burst = await Promise.all(
+    Array.from({ length: 10 }, (_, idx) => postMcp(tokB, { jsonrpc: "2.0", id: 100 + idx, method: "tools/list" }, sidB))
+  );
+  for (const r of burst) assert.equal(r.status, 200, "concurrent MCP requests must all succeed");
+  const afterBurst = JSON.parse(fs.readFileSync(sessionsFile, "utf8"));
+  assert.ok(afterBurst[sidB], "sessions.json must retain active session after concurrent burst");
 } finally {
   await new Promise((resolve) => srv.close(resolve));
 }
@@ -443,6 +451,64 @@ assert.equal(w2.result.unchanged, true);
 assert.equal(w2.result.snapshot, null);
 const snapCount2 = fs.existsSync(snapDir) ? fs.readdirSync(snapDir).length : 0;
 assert.equal(snapCount2, 1, "identical repeated fs_write must not create duplicate snapshot");
+
+// 6g. fast_search & quick_outline 通过 cfg.fastCliPath 正确传参（不依赖环境变量）
+const fakeFastCli = path.join(hubDir, "fake_fast_cli.mjs");
+fs.writeFileSync(
+  fakeFastCli,
+  'process.stdout.write(JSON.stringify({ argv: process.argv.slice(2) }));\n',
+  "utf8"
+);
+const oldFastEnv = process.env.LOCAL_MCP_FAST_CLI;
+delete process.env.LOCAL_MCP_FAST_CLI;
+try {
+  const fastCfg = { hubRoot: hubDir, fastCliPath: fakeFastCli, roots: [{ path: hubDir, mode: "rw" }] };
+  const sRes = await executeTool("fast_search", { cwd: hubDir, queries: [{ type: "text", pattern: "hello" }] }, fastCfg);
+  assert.equal(sRes.ok, true, `fast_search with cfg.fastCliPath failed: ${JSON.stringify(sRes)}`);
+  assert.ok(String(sRes.result).includes('"search"'));
+  const oRes = await executeTool("quick_outline", { cwd: hubDir, paths: [idempFile] }, fastCfg);
+  assert.equal(oRes.ok, true, `quick_outline with cfg.fastCliPath failed: ${JSON.stringify(oRes)}`);
+  assert.ok(String(oRes.result).includes('"outline"'));
+} finally {
+  if (oldFastEnv !== undefined) process.env.LOCAL_MCP_FAST_CLI = oldFastEnv;
+}
+
+// 6h. cf_worker/worker.mjs：GET /mcp 透传 mcp-session-id；webSocketClose 立即退回 pending 请求
+const { default: workerDefault, HubMcpBridge } = await import("./tools/local_mcp_bridge/cf_worker/worker.mjs");
+let capturedAuthReq = null;
+const fakeEnv = {
+  AGENT_SECRET: "unit-secret",
+  BRIDGE: {
+    idFromName: (n) => n,
+    get: () => ({
+      fetch: async (req) => {
+        capturedAuthReq = req;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 0, result: {} }), { status: 200 });
+      },
+    }),
+  },
+};
+const ac = new AbortController();
+const getRes = await workerDefault.fetch(
+  new Request("https://example.workers.dev/mcp", {
+    method: "GET",
+    headers: { authorization: "Bearer tok", "mcp-session-id": "mcp-test-sid-001" },
+    signal: ac.signal,
+  }),
+  fakeEnv
+);
+assert.equal(getRes.status, 200);
+assert.equal(capturedAuthReq.headers.get("mcp-session-id"), "mcp-test-sid-001");
+assert.equal(getRes.headers.get("mcp-session-id"), "mcp-test-sid-001");
+ac.abort();
+
+const bridgeObj = new HubMcpBridge({ getWebSockets: () => [] }, fakeEnv);
+let pendingReply = null;
+bridgeObj.pending.set(42, (val) => { pendingReply = val; });
+await bridgeObj.webSocketClose();
+assert.ok(pendingReply, "webSocketClose must fail pending requests immediately");
+assert.equal(pendingReply.status, 503);
+assert.equal(bridgeObj.pending.size, 0);
 
 // 7. 绝不在仓库内创建 .hand
 assert.equal(fs.existsSync(path.resolve("tools/local_mcp_bridge/.hand")), false);

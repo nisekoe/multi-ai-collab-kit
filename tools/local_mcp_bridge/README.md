@@ -46,7 +46,7 @@
 > **重要已知边界与实战避坑（必看）**：
 > 1. **Gemini 网页端平台边界**：自定义 MCP 连接器仅在**普通对话 / 任务模式**中生效，首句必须触发 `@<MCP名称>` 工具芯片才挂载（长对话压缩后如丢挂载再 `@` 一次即可恢复）；**Notebook 类对话不支持调用自定义 MCP**。
 > 2. **OAuth `/authorize` 故意不用 302 重定向**：表单 POST 授权成功后返回 HTTP 200 HTML ＋ `window.location.replace(...)` 顶级 GET 跳板，专门规避 Chromium 跨站 `POST → 302` 丢失 `SameSite=Lax` 状态 Cookie 的坑，二开时切勿改回 302。
-> 3. **WebSocket 子协议与代理穿透**：`ws_bridge.mjs` 用标准 RFC 6455 `Sec-WebSocket-Protocol: ["hub-mcp-v1", "auth.<secret>"]` 鉴权（密钥绝不进 URL 查询串）；Worker 返回 101 时**只回显 `"hub-mcp-v1"`**，绝不回显 `auth.<secret>`；代理环境下需保留 `NODE_USE_ENV_PROXY=1`。
+> 3. **WebSocket 子协议与代理穿透**：`ws_bridge.mjs` 用标准 RFC 6455 `Sec-WebSocket-Protocol: ["hub-mcp-v1", "auth.<secret>"]` 鉴权（密钥绝不进 URL 查询串）；Worker 返回 101 时**只回显 `"hub-mcp-v1"`**，绝不回显 `auth.<secret>`；代理环境下需保留 `NODE_USE_ENV_PROXY=1`。客户端每 30 秒发心跳、超过 75 秒无回音自动断线重连；Worker 端已透传 `mcp-session-id` 并在本机断线时立即返回 503，不再干等超时（升级 `worker.mjs` 后请重新执行一次 `npx wrangler deploy`）。
 > 4. **诚实的信任边界**：`run_shell` / `run_checks` / `batch_edit.verify` / `mar_exec run` 均**默认关闭（`allowShellExec: false`）**，仅在 `config.json` 显式设为 `true` 时开放；开启后属于面向个人可信自托管的**防误操作护栏**（路径白名单＋命令黑名单＋快照/软删），**不是操作系统级多租户沙箱**；默认同时关闭 `allowAllLocalDrives` 与 `allowLegacyMasterToken`，并强制保护库外密钥目录防误写。
 > 5. **本地索引排除**：若本机开启了全文检索/网盘同步，请将库外 `secrets` 目录与 `.hand/`（审计日志/快照）加入排除列表。
 > 6. **MCP 2025-11-25 会话生命周期与 Gemini `Sync schema`**：服务端严格按 MCP 2025-11-25 规范在每次 `initialize` 时为每个客户端签发独立 `mcp-session-id` 并绑定票据主体持久化到库外 `sessions.json`（跨重启有效；未签发、跨主体或经 `DELETE /mcp` 终止的会话一律返回 `404`）；全部 16 个工具按实际副作用诚实声明 4 项 `annotations`（7 只读 `readOnlyHint: true`、`collab_send` 为纯新增＋支持远端 `destructiveHint: false, openWorldHint: true`，所有可能覆盖/删改或执行命令的工具保守标 `destructiveHint: true`）。升级服务或调整工具定义重启后，请在 `gemini.google.com/devmode` 点击一次 **Sync schema** 刷新前端缓存。

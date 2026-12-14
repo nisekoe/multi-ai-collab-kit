@@ -107,7 +107,10 @@ function connect() {
   const ws = new WebSocket(wsUrl, ["hub-mcp-v1", `auth.${secret}`]);
   activeWs = ws;
 
+  let lastPongAt = 0;
+
   ws.addEventListener("open", () => {
+    lastPongAt = Date.now();
     fs.mkdirSync(path.dirname(URL_FILE), { recursive: true });
     fs.writeFileSync(URL_FILE, workerUrl + "\n", "utf8");
     console.log("\n======================================================================");
@@ -119,16 +122,24 @@ function connect() {
 
     if (pingTimer) clearInterval(pingTimer);
     pingTimer = setInterval(() => {
-      if (ws.readyState === 1) {
-        try { ws.send(JSON.stringify({ type: "ping" })); } catch {}
+      if (ws.readyState !== 1) return;
+      if (lastPongAt && Date.now() - lastPongAt > 75000) {
+        console.warn("[ws_bridge] Heartbeat pong timeout (>75s), closing stale connection to reconnect...");
+        try { ws.close(4000, "pong_timeout"); } catch {}
+        return;
       }
-    }, 50000);
+      try { ws.send(JSON.stringify({ type: "ping" })); } catch {}
+    }, 30000);
   });
 
   ws.addEventListener("message", async (ev) => {
     let msg;
     try { msg = JSON.parse(String(ev.data || "")); } catch { return; }
-    if (!msg || msg.type === "pong") return;
+    if (!msg) return;
+    if (msg.type === "pong") {
+      lastPongAt = Date.now();
+      return;
+    }
     if (msg.type === "http_req" && msg.id != null) {
       const reply = await forwardLocalHttp(port, msg);
       if (ws.readyState === 1) {

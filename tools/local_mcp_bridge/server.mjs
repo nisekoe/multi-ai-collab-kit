@@ -25,8 +25,42 @@ const HTTP_LOG_FILE = path.join(HAND_DIR, "http_debug.jsonl");
 const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const MAX_PERSISTED_SESSIONS = 128;
 
+const sessionStoreCache = new Map(); // file -> { mtimeMs, size, store }
+
 function getSessionsFile(handDir = null) {
   return path.join(handDir || resolveHandDir(), "sessions.json");
+}
+
+function cloneSessions(store) {
+  const out = {};
+  for (const [k, v] of Object.entries(store || {})) {
+    if (v && typeof v === "object") out[k] = { ...v };
+  }
+  return out;
+}
+
+function replaceFileSyncSafe(tmp, file) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (err) {
+      const code = err && err.code;
+      if (attempt < 4 && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+        const until = Date.now() + 8 * (attempt + 1);
+        while (Date.now() < until) { /* brief sync backoff for Windows file lock */ }
+        continue;
+      }
+      try {
+        fs.copyFileSync(tmp, file);
+        try { fs.unlinkSync(tmp); } catch {}
+        return;
+      } catch {
+        try { fs.unlinkSync(tmp); } catch {}
+        throw err;
+      }
+    }
+  }
 }
 
 function saveSessionsStore(store, handDir = null) {
@@ -41,27 +75,41 @@ function saveSessionsStore(store, handDir = null) {
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, file);
+  replaceFileSyncSafe(tmp, file);
+  try {
+    const st = fs.statSync(file);
+    sessionStoreCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, store: cloneSessions(normalized) });
+  } catch {
+    sessionStoreCache.set(file, { mtimeMs: -1, size: -1, store: cloneSessions(normalized) });
+  }
 }
 
 function loadSessionsStore(handDir = null) {
   const file = getSessionsFile(handDir);
-  if (!fs.existsSync(file)) return {};
+  const cached = sessionStoreCache.get(file);
+  if (!fs.existsSync(file)) {
+    sessionStoreCache.delete(file);
+    return {};
+  }
   try {
+    const st = fs.statSync(file);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cloneSessions(cached.store);
+    }
     const raw = fs.readFileSync(file, "utf8").trim();
     if (!raw) {
-      saveSessionsStore({}, handDir);
-      return {};
+      // 空文件时不直接清空缓存里的已知会话，仅在无缓存时返回空对象
+      return cached ? cloneSessions(cached.store) : {};
     }
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      saveSessionsStore({}, handDir);
-      return {};
+      return cached ? cloneSessions(cached.store) : {};
     }
+    sessionStoreCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, store: cloneSessions(parsed) });
     return parsed;
   } catch {
-    try { saveSessionsStore({}, handDir); } catch {}
-    return {};
+    // 并发读撞车或瞬时读取失败时绝不覆写清空 sessions.json，回退内存缓存
+    return cached ? cloneSessions(cached.store) : {};
   }
 }
 

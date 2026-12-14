@@ -156,8 +156,32 @@ export class HubMcpBridge {
     }
   }
 
-  async webSocketClose() {}
-  async webSocketError() {}
+  failPending(reason = "agent_disconnected") {
+    if (!this.pending.size) return;
+    const payload = btoa(JSON.stringify({ ok: false, error: reason }));
+    for (const [id, resolve] of this.pending.entries()) {
+      this.pending.delete(id);
+      try {
+        resolve({
+          status: 503,
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+          bodyB64: payload,
+        });
+      } catch {}
+    }
+  }
+
+  async webSocketClose() {
+    if (this.state.getWebSockets().length === 0) {
+      this.failPending("agent_disconnected");
+    }
+  }
+
+  async webSocketError() {
+    if (this.state.getWebSockets().length === 0) {
+      this.failPending("agent_ws_error");
+    }
+  }
 }
 
 export default {
@@ -209,12 +233,15 @@ export default {
     }
 
     if (url.pathname === "/mcp" && request.method === "GET") {
+      const incomingSid = request.headers.get("mcp-session-id") || "";
+      const authHeaders = {
+        "content-type": "application/json",
+        authorization: request.headers.get("authorization") || "",
+        ...(incomingSid ? { "mcp-session-id": incomingSid } : {}),
+      };
       const authReq = new Request(new URL("/mcp" + url.search, request.url), {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: request.headers.get("authorization") || "",
-        },
+        headers: authHeaders,
         body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "ping" }),
       });
       const authRes = await stub.fetch(authReq);
@@ -229,10 +256,13 @@ export default {
           request.signal.addEventListener("abort", () => { clearInterval(timer); try { controller.close(); } catch {} });
         },
       });
-      return new Response(stream, {
-        status: 200,
-        headers: { ...CORS, "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store" },
-      });
+      const sseHeaders = {
+        ...CORS,
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-store",
+        ...(incomingSid ? { "mcp-session-id": incomingSid } : {}),
+      };
+      return new Response(stream, { status: 200, headers: sseHeaders });
     }
 
     return stub.fetch(request);
