@@ -1,5 +1,26 @@
 # 变更记录
 
+## 1.1.0（2026-12-14）
+
+- **A. 通用选窗卡片服务升级（四方普惠：`tools/card_service.py`）**：
+  - 修正分组右上角计数口径：仅统计真实会话条数，不再把末尾「＋ 新建窗口」或辅助操作计入会话数（空项目干净显示 `0 条` + 新建按钮）。
+  - 单组展示上限放宽至 12 条，超限时在组头明确标出 `显示 X/Y 条` 并始终钉住末尾新建按钮不被裁切；新增 `action` 分组徽章（快捷操作）；将滚轮事件绑定到整个弹窗，确保多项目长列表随时顺滑滚动。
+  - 按 `option.app` 区分新建行为（`dsh` / `codex` / `antigravity` / `browser` 互不干扰），为四端共享同一张通用卡片打好底座。
+- **B. Codex 项目账本对齐、脏线程过滤、标题修正与后台脱钩护送（`tools/codex_picker_adapter.py` / `tools/send_codex.py` / `tools/codex_direct.py` / `tools/reach_gpt.py`）**：
+  - 只读接入 `.codex-global-state.sqlite`（回退 `.codex-global-state.json`）读取 `local-projects`、`project-order`、`thread-project-assignments` 与 `projectless-thread-ids`，优先按显式归属分项目，彻底解决共享根目录（如多项目共用同一工作根）时会话串项目、新项目不显示的问题。
+  - `verify_target()` 过滤后台 `subagent` 子代理线程与 `attached_thread_parent_id` 非空的附属分支线程，消除「无标题」脏条与数量虚高；`send_codex.py` 统一采用 `别名 > catalog.display_title > threads.name > threads.title` 显示标题并按最近活动倒序，彻底对齐桌面侧边栏。
+  - 选窗卡片按侧边栏顺序展示全部项目（含 0 会话空项目），**每个项目组及无项目会话区末尾均固定附带「＋ 在本项目新建窗口并直投首条」**。
+  - 新增 `--project <项目名/ID>`：配 `--new` 直接按项目根目录建新窗投递不弹卡；配 `--confirmed` 单窗项目唯一命中直投（多窗/空项目明确拒猜并列候选）；配 `--window-title --confirmed` 可限定项目内精准匹配。
+  - 合并 `codex_direct.py` 无黑窗后台脱钩护送与空闲心跳超时（`IdleTimeoutError`、`--detach`、`wait_for_completion`），`send_codex.py` 默认 `queue` 模式下受理即返、后台护送完成自动唤醒桌面；`reach_gpt.py` 新增通用 `infer_peer_agent()` 避免非桌面端发件误标角色。
+- **C. Antigravity / DSH / Browser 三端卡片与项目直投全面对齐**：
+  - **Antigravity（`tools/ask_card.py`）**：读取 `~/.gemini/config/projects/*.json` 补齐全部用户项目（含 0 会话空项目，排除内部 `sidecar` 插件项目），每个项目组末尾均附带携带专属 `project_id` 的「＋ 在「项目名」新建窗口」；新增 `--project <项目名/ID>`，彻底解决多项目共享同一目录时新建窗口误落第一个项目的问题。
+  - **DSH（`tools/dsh_draft.py` / `tools/reach_dsh.py`）**：读取 `workspace.json` 全部工作区，多工作区时按工作区分组（含空工作区）且每组末尾附专属新建按钮；新增 `--title`（按活跃窗口标题唯一匹配直投）与 `--project`（按工作区名/ID 指定新建）。
+  - **Browser（`tools/browser_bridge_cli.py`）**：正式接入通用弹窗卡片（`--ask` / `--card-timeout`），拉取已开标签页、侧边栏最近对话与本地永久链接库分组展示，并在末尾附带「＋ 新建网页对话并投递」。
+- **D. 统一门面、Super-MCP 与本机兼容底座增强**：
+  - `tools/collab_send.py` 与 `tools/local_mcp_bridge/tools.mjs`：全线打通 `--project`（MCP `project`）、四端 `--title` 转发及 `browser --ask`；修复 MCP 平台别名归一化、`antigravity_direct.py --list --json` 纯净 JSON 输出与 `--tail` 异常收口、`msg_envelope.py` 残缺回程地址校验。
+  - `tools/service_ensure.py` 兼容 `_state/services.json` 与 `00-config/services.json`；`tools/channel_params.py` 通用支持自定义桌面段名与 `token_secret` 库外秘钥指针（零硬编码私人称呼）。
+- **E. 回归测试**：新增 `tests/test_card_and_project_dispatch.py`，覆盖通用卡片计数辅助、Codex 全局状态归属/空项目/噪声过滤/`--project` 直投、Antigravity 空项目/每组新建/共享目录 `project_id` 精确绑定、DSH 多工作区卡片/`--title` 直投、Browser `--ask` 卡片及 `collab_send` 路由；全量 199 项离线测试通过。
+
 ## 1.0.4（2026-12-14）
 
 - **A. 全平台奉命直建新窗并投递（`--new` / `--new-window`，全程不弹选窗卡）**：

@@ -2,10 +2,10 @@
 
 `tools/send_codex.py` 是统一投递入口：已有对话交由 `tools/reach_gpt.py` 复验与队列投递，新建对话默认交由 `tools/codex_direct.py` 一键直投。先运行 `python tools/reach_gpt.py --list` 查看本机候选，或者按 [卡片说明](setup-card-service.md) 启动本机选窗服务。
 
-- `--ask` 由用户在卡片上选已有会话，或点击分组末尾「＋ 新建窗口并直投首条（一次点击）」直接建窗并投递首条。
-- `--new --new-cwd <目录>` 直接在指定工作目录新建持久对话、直投首条并在桌面端打开同一条会话。
-- `--thread <会话号> --confirmed` 用于用户已点名的窗口；有来件回程地址时用 `--reply-to "codex|local|<会话号>"` 原址回复。
-- `--mode queue`（`reach_gpt.py` 与 `send_codex.py` 均已设为默认）：非阻塞追加到 Codex 队列并自动通过 `codex://threads/<id>` 唤醒现存活桌面实例（可用 `--no-wake` 关闭）。受限于 Codex 桌面端架构，目前没有“运行中直接中途插话”接口，以 `queue` 作为插入式协作的等价实现；上一轮中断或已有待处理项时会按闸拦截。
+- `--ask` 由用户在卡片上选已有会话，或点击任意项目（含空项目）与会话区末尾的「＋ 在本项目新建窗口并直投首条」直接建窗并投递首条；支持 `--project <项目名/ID>` 置顶该项目。
+- `--new --project <项目名/ID>`（或 `--new --new-cwd <目录>`）直接按目标项目或指定工作目录新建持久对话、直投首条并在桌面端打开同一条会话（不弹卡片）。
+- `--thread <会话号> --confirmed`、`--window-title <标题> --confirmed`（可配 `--project` 收窄范围）或单窗项目 `--project <项目名/ID> --confirmed` 用于用户已点名的目标；有来件回程地址时用 `--reply-to "codex|local|<会话号>"` 原址回复。
+- `--mode queue`（`reach_gpt.py` 与 `send_codex.py` 均已设为默认）：续聊非阻塞追加到 Codex 队列并自动通过 `codex://threads/<id>` 唤醒现存活桌面实例（可用 `--no-wake` 关闭）；新建走 `codex_direct.py` 无黑窗后台脱钩护送（受理即返、按空闲心跳防卡死、完成自动在桌面打开）。上一轮中断或已有待处理项时会按闸拦截。
 - `--mode sync`（需显式指定，阻塞兜底）：通过 `codex exec resume` 同步续跑一轮，用于桌面端未运行时的兜底。
 - `--dry-run` 复验并预览正文，不弹卡、不落库、不启动后端。`--file <文件>` 可读取 UTF-8 长文。
 

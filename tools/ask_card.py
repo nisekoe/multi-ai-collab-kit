@@ -23,16 +23,19 @@ _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 
 
 def normalize_workspace_uri(raw_path: str, default_uri: str = "") -> str:
-    """将本地目录或 file:// URI 统一规整为 Antigravity 接受的 file:/// URI。"""
+    """将本地目录或 file:// URI 统一规整为 Antigravity 接受的标准 file:/// URI（含相对路径解析与 URI 百分号编码）。"""
     s = (raw_path or "").strip()
     if not s:
         return default_uri or _default_new_workspace()
     if s.lower().startswith("file://"):
         return s
-    norm = s.replace("\\", "/").rstrip("/")
-    if len(norm) >= 2 and norm[1] == ":":
-        norm = norm[0].lower() + norm[1:]
-    return "file:///" + norm.lstrip("/")
+    p = Path(s).expanduser()
+    if not p.is_absolute():
+        p = p.resolve()
+    uri = p.as_uri()
+    if len(uri) >= 10 and uri.startswith("file:///") and uri[9] == ":":
+        uri = "file:///" + uri[8].lower() + uri[9:]
+    return uri
 
 
 def resolve_direct_antigravity_target(adapter, want: str):
@@ -59,12 +62,7 @@ def resolve_direct_antigravity_target(adapter, want: str):
         kw_res = adapter.resolve(keyword=want)
         if kw_res.ok and kw_res.candidate is not None:
             return True, kw_res.candidate, kw_res.matched_by, kw_res.code, kw_res.detail, kw_res.candidates
-        if kw_res.matched_by == "truncated_block" and len(kw_res.candidates) == 1:
-            cand = kw_res.candidates[0]
-            vr = adapter.verify_target(cand.id, require_whitelist=False)
-            if vr.ok and vr.candidate is not None:
-                return True, vr.candidate, "unique_keyword_confirmed", 0, "ok", [vr.candidate]
-            return False, vr.candidate, vr.reason, vr.code, vr.detail, [cand]
+        # 列表截断（>100 会话）时禁止绕过 truncated_block 自动放行模糊关键词匹配，避免错投旧窗
         res = kw_res
 
     return False, res.candidate, res.matched_by, res.code, res.detail, res.candidates
@@ -172,10 +170,31 @@ def _default_new_workspace() -> str:
         return Path.cwd().resolve().as_uri()
 
 
-def new_window_option(workspace_uri: str) -> dict:
+def new_window_option(
+    workspace_uri: str,
+    *,
+    project_id: str = "",
+    project_name: str = "",
+) -> dict:
     folder = workspace_uri.rstrip("/").split("/")[-1] or workspace_uri
+    if project_id:
+        label = f"＋ 在「{project_name}」新建窗口" if project_name else "＋ 在本项目新建窗口"
+        return {
+            "id": f"__new__:{project_id}",
+            "action": "new_window",
+            "app": "antigravity",
+            "project_id": project_id,
+            "project": project_name,
+            "workspace_uri": workspace_uri,
+            "label": label,
+            "description": f"在此项目新建对话并保留项目归属（{folder}）",
+            "tags": ["新建"],
+        }
     return {
         "id": NEW_ID,
+        "action": "new_window",
+        "app": "antigravity",
+        "workspace_uri": workspace_uri,
         "label": "＋ 新建一个窗口",
         "description": f"在 {folder} 工作区新建（{workspace_uri}）",
         "tags": ["新建"],
@@ -194,30 +213,107 @@ def create_conversation(workspace_uri: str, *, project_id: str = "", title: str 
     return conv_id
 
 
-def _project_titles() -> dict:
-    titles: dict[str, str] = {}
-    for path in (Path.home() / ".gemini" / "config" / "projects").glob("*.json"):
+def _load_projects(projects_dir: Path | None = None) -> list[dict]:
+    """读取本机 Antigravity 全部用户项目（排除 sidecar 内部插件项目），含工作区 URI。"""
+    base = projects_dir if projects_dir is not None else (Path.home() / ".gemini" / "config" / "projects")
+    if not base.is_dir():
+        return []
+    items: list[dict] = []
+    for path in sorted(base.glob("*.json")):
         try:
             project = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
-        if isinstance(project, dict) and project.get("id") and project.get("name"):
-            titles.setdefault(str(project["id"]), str(project["name"]))
+        if not isinstance(project, dict):
+            continue
+        if project.get("sidecar"):
+            continue
+        pid = str(project.get("id") or "").strip()
+        name = str(project.get("name") or "").strip()
+        if not pid or not name:
+            continue
+        uris: list[str] = []
+        resources = (project.get("projectResources") or {}).get("resources")
+        if isinstance(resources, list):
+            for res in resources:
+                if not isinstance(res, dict):
+                    continue
+                cand = res.get("folderUri")
+                if isinstance(cand, str) and cand.strip() and cand.strip() not in uris:
+                    uris.append(cand.strip())
+                git_folder = res.get("gitFolder")
+                if isinstance(git_folder, dict):
+                    gcand = git_folder.get("folderUri")
+                    if isinstance(gcand, str) and gcand.strip() and gcand.strip() not in uris:
+                        uris.append(gcand.strip())
+        items.append({
+            "id": pid,
+            "name": name,
+            "workspace_uris": uris,
+            "workspace_uri": uris[0] if uris else "",
+        })
+    return items
+
+
+def _project_titles(projects_dir: Path | None = None) -> dict:
+    titles: dict[str, str] = {}
+    for proj in _load_projects(projects_dir):
+        titles.setdefault(proj["id"], proj["name"])
     return titles
 
 
-def antigravity_groups(limit_each: int = 6, *, binding: str = "") -> list[dict]:
+def _norm_project_key(value: str) -> str:
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def resolve_antigravity_project(
+    query: str,
+    *,
+    projects_dir: Path | None = None,
+) -> tuple[dict | None, list[dict]]:
+    """按项目 ID / 精确项目名 / 唯一子串解析 Antigravity 项目，0 命中或重名均拒猜。"""
+    raw = str(query or "").strip()
+    if not raw:
+        return None, []
+    projects = _load_projects(projects_dir)
+    for proj in projects:
+        if proj["id"] == raw:
+            return proj, [proj]
+    q_key = _norm_project_key(raw)
+    exact = [p for p in projects if _norm_project_key(p["name"]) == q_key]
+    if len(exact) == 1:
+        return exact[0], exact
+    if len(exact) > 1:
+        return None, exact
+    sub = [p for p in projects if q_key in _norm_project_key(p["name"])]
+    if len(sub) == 1:
+        return sub[0], sub
+    return None, sub
+
+
+def antigravity_groups(
+    limit_each: int = 6,
+    *,
+    binding: str = "",
+    include_new: bool = True,
+    default_workspace: str = "",
+    priority_project_id: str = "",
+    projects_dir: Path | None = None,
+) -> list[dict]:
     import antigravity_adapter
 
     client = antigravity_adapter.build_transport_client()
     summaries = (client.get_conversations() or {}).get("trajectorySummaries")
     if not isinstance(summaries, dict):
         raise ValueError("Antigravity 没有返回对话清单")
-    titles = _project_titles()
+    projects_list = _load_projects(projects_dir)
+    proj_by_id = {p["id"]: p for p in projects_list}
+    titles = {p["id"]: p["name"] for p in projects_list}
+    eff_ws = default_workspace or _default_new_workspace()
     outside = "outside-of-project"
     newest = datetime.now(timezone.utc)
     fresh = []
-    buckets: dict[str, list[dict]] = {}
+    buckets: dict[str, list[dict]] = {p["id"]: [] for p in projects_list}
     for target, summary in summaries.items():
         if not isinstance(summary, dict):
             continue
@@ -261,14 +357,41 @@ def antigravity_groups(limit_each: int = 6, *, binding: str = "") -> list[dict]:
     groups = []
     if fresh:
         groups.append({"title": "刚开的窗口（30 分钟内）", "kind": "session", "options": options(fresh)})
-    by_project = sorted(buckets, key=lambda project: max(row["_last"] for row in buckets[project]), reverse=True)
-    for project in sorted(by_project, key=lambda project: project == outside):
+
+    active_projects = [
+        pid for pid in buckets
+        if pid != outside and buckets[pid]
+    ]
+    empty_projects = [
+        pid for pid in buckets
+        if pid != outside and not buckets[pid]
+    ]
+    active_projects.sort(key=lambda pid: max(row["_last"] for row in buckets[pid]), reverse=True)
+    empty_projects.sort(key=lambda pid: titles.get(pid, pid).casefold())
+    ordered_projects = active_projects + empty_projects
+    if priority_project_id and priority_project_id in ordered_projects:
+        ordered_projects.remove(priority_project_id)
+        ordered_projects.insert(0, priority_project_id)
+    if outside in buckets:
+        ordered_projects.append(outside)
+
+    for project in ordered_projects:
         rows = by_activity(row for row in buckets[project] if row["id"] not in picked_ids)
-        if not rows:
+        if rows:
+            rows[0]["tags"].insert(0, "最近活跃")
+        opts = options(rows)
+        if include_new:
+            if project == outside:
+                opts.append(new_window_option(eff_ws))
+            else:
+                proj_info = proj_by_id.get(project) or {}
+                proj_name = titles.get(project, "未命名项目")
+                proj_ws = proj_info.get("workspace_uri") or eff_ws
+                opts.append(new_window_option(proj_ws, project_id=project, project_name=proj_name))
+        if not opts:
             continue
-        rows[0]["tags"].insert(0, "最近活跃")
         title = "会话区（不属于项目）" if project == outside else titles.get(project, "未命名项目")
-        groups.append({"title": title, "kind": "session" if project == outside else "project", "options": options(rows)})
+        groups.append({"title": title, "kind": "session" if project == outside else "project", "options": opts})
     return groups
 
 
@@ -287,7 +410,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="显式声明无需跨窗回信（回信卡标「无需回信」且不附回传命令；默认要求完成后回传原窗）")
     parser.add_argument("--no-wait", action="store_true", help="投递后不等待对方回复")
     parser.add_argument("--new", "--new-window", dest="new_window", action="store_true",
-                        help="奉命跳过选窗卡，直接按 --new-workspace 新建 Antigravity 窗口并投递")
+                        help="奉命跳过选窗卡，直接按 --new-workspace 新建 Antigravity 窗口（提供 --send-text/--send-file 时顺带投递，省略则仅建空窗）")
     parser.add_argument("--target", default="",
                         help="跳过选窗卡，直接按会话 UUID / 别名 / 精确标题 / 唯一关键词投递")
     parser.add_argument("--reply-to", default="",
@@ -300,18 +423,33 @@ def main(argv: list[str] | None = None) -> int:
                         help="只演练目标解析与校验，不弹卡、不建窗、不真发")
     parser.add_argument("--new-workspace", default="",
                         help="新建窗口用的工作区路径或 file:/// URI（默认取 ANTIGRAVITY_NEW_WORKSPACE / 已配置工作根 / 当前目录）")
+    parser.add_argument("--project", default="",
+                        help="按 Antigravity 项目名/ID 定位目标项目（配 --new 精准归属项目新建；配弹卡置顶该项目）")
     parser.add_argument("--no-new", action="store_true",
                         help="卡片里不给「新建窗口」选项（默认提供，三端统一）")
     args = parser.parse_args(argv)
 
     target_arg = (args.target or "").strip()
     reply_to_arg = (args.reply_to or "").strip()
+    project_arg = (args.project or "").strip()
     if args.new_window and (target_arg or reply_to_arg):
         print("参数冲突：--new/--new-window 不能与 --target 或 --reply-to 同时使用。", file=sys.stderr)
         return 2
     if target_arg and reply_to_arg:
         print("参数冲突：--target 与 --reply-to 不能同时使用。", file=sys.stderr)
         return 2
+
+    resolved_project = None
+    if project_arg:
+        resolved_project, proj_matches = resolve_antigravity_project(project_arg)
+        if resolved_project is None:
+            if not proj_matches:
+                avail = "、".join(p["name"] for p in _load_projects()[:12]) or "无"
+                print(f"未找到名为「{project_arg}」的 Antigravity 项目。当前项目：{avail}", file=sys.stderr)
+                return 2
+            avail = "；".join(f"{p['name']}({p['id'][:8]})" for p in proj_matches[:8])
+            print(f"项目「{project_arg}」命中 {len(proj_matches)} 个项目，请指定更精确名称或 ID：{avail}", file=sys.stderr)
+            return 2
 
     body = args.send_text or ""
     if args.send_file:
@@ -323,15 +461,19 @@ def main(argv: list[str] | None = None) -> int:
 
     eff_from_addr = msg_envelope.infer_from_addr(args.from_addr) or None
     reply_mode = "none" if args.no_reply else "required"
-    new_workspace = normalize_workspace_uri(args.new_workspace, _default_new_workspace())
+    proj_default_ws = (resolved_project or {}).get("workspace_uri") or ""
+    new_workspace = normalize_workspace_uri(args.new_workspace, proj_default_ws or _default_new_workspace())
 
     if args.new_window:
+        target_pid = (resolved_project or {}).get("id") or ""
         if args.dry_run:
             out = {
                 "ok": True,
                 "mode": "create_new",
                 "dry_run": True,
                 "workspace": new_workspace,
+                "project_id": target_pid,
+                "project_name": (resolved_project or {}).get("name") or "",
                 "from_addr": eff_from_addr or "",
                 "has_body": bool(body.strip()),
                 "note": "dry-run 演练通过（正式发送将直接新建 Antigravity 窗口并投递，不弹卡片）",
@@ -339,11 +481,17 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, ensure_ascii=False))
             return 0
         try:
-            target = create_conversation(new_workspace)
+            if target_pid:
+                target = create_conversation(new_workspace, project_id=target_pid)
+            else:
+                target = create_conversation(new_workspace)
         except (OSError, ValueError, RuntimeError) as exc:
             print(f"新建窗口失败：{exc}", file=sys.stderr)
             return 5
         out: dict = {"mode": "create_new", "workspace": new_workspace, "target": target, "created": target}
+        if target_pid:
+            out["project_id"] = target_pid
+            out["project_name"] = (resolved_project or {}).get("name") or ""
         if body.strip():
             import antigravity_adapter
             adapter = antigravity_adapter.AntigravityAdapter()
@@ -423,8 +571,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        groups = antigravity_groups(binding=args.binding)
-        if not args.no_new:
+        try:
+            groups = antigravity_groups(
+                binding=args.binding,
+                include_new=not args.no_new,
+                default_workspace=new_workspace,
+                priority_project_id=(resolved_project or {}).get("id") or "",
+            )
+        except TypeError:
+            groups = antigravity_groups(binding=args.binding)
+        if args.no_new:
+            cleaned_groups = []
+            for grp in groups:
+                opts = [
+                    o for o in (grp.get("options") or [])
+                    if o.get("action") != "new_window"
+                    and o.get("id") != NEW_ID
+                    and not str(o.get("id") or "").startswith("__new__:")
+                ]
+                if opts:
+                    cleaned_groups.append({**grp, "options": opts})
+            groups = cleaned_groups
+        else:
             groups = [{"title": "新建窗口", "kind": "action",
                        "options": [new_window_option(new_workspace)]}] + groups
         if not groups:
@@ -440,9 +608,19 @@ def main(argv: list[str] | None = None) -> int:
     if selected is None:
         return 5
     target = selected["id"]
-    if target == NEW_ID:
+    is_new_pick = (
+        target == NEW_ID
+        or selected.get("action") == "new_window"
+        or str(target).startswith("__new__:")
+    )
+    if is_new_pick:
+        pick_pid = str(selected.get("project_id") or "").strip()
+        pick_ws = str(selected.get("workspace_uri") or "").strip() or new_workspace
         try:
-            target = create_conversation(new_workspace)
+            if pick_pid:
+                target = create_conversation(pick_ws, project_id=pick_pid)
+            else:
+                target = create_conversation(pick_ws)
         except (OSError, ValueError, RuntimeError) as exc:
             print(f"新建窗口失败：{exc}", file=sys.stderr)
             return 5

@@ -740,7 +740,14 @@ def main(argv=None) -> int:
         if not cid:
             print("请指定 --conv-id <convId>（或设置 ANTIGRAVITY_CONVERSATION_ID）", file=sys.stderr)
             return 2
-        data = client.get_steps_tail(cid, tail=args.tail)
+        try:
+            data = client.get_steps_tail(cid, tail=args.tail)
+        except AntigravityHttpError as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "convId": cid, "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"读取对话轨迹失败：{exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps({"convId": cid, **data}, ensure_ascii=False, indent=2))
             return 0
@@ -761,13 +768,18 @@ def main(argv=None) -> int:
             else:
                 print(f"--- #{idx} [{role}] ({status}) ---")
         return 0
-    print(f"discover_ls: {len(instances)} alive in {ms:.1f} ms")
-    for inst in instances:
-        print(f"  pid={inst.pid} scheme={inst.scheme} http={inst.http_port} https={inst.https_port} app={inst.app_data_dir}")
+    json_list = bool(args.list and args.json)
+    if not json_list:
+        print(f"discover_ls: {len(instances)} alive in {ms:.1f} ms")
+        for inst in instances:
+            print(f"  pid={inst.pid} scheme={inst.scheme} http={inst.http_port} https={inst.https_port} app={inst.app_data_dir}")
     if not instances:
+        if json_list:
+            print("未发现存活的 Antigravity Language Server", file=sys.stderr)
         return 2
     convs = client.get_conversations().get("trajectorySummaries") or {}
-    print(f"conversations: {len(convs)}")
+    if not json_list:
+        print(f"conversations: {len(convs)}")
     if args.list:
         rows = []
         shown = 0
@@ -778,10 +790,10 @@ def main(argv=None) -> int:
             title = str(ann.get("title") or summary.get("summary") or summary.get("title") or "").replace("\n", " ").strip()[:60]
             status = str(summary.get("status") or "")
             rows.append({"convId": cid, "status": status, "title": title})
-            if not args.json:
+            if not json_list:
                 print(f"  {cid}  [{status}]  {title}")
             shown += 1
-        if args.json:
+        if json_list:
             print(json.dumps(rows, ensure_ascii=False, indent=2))
     return 0
 

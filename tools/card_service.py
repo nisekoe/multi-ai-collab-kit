@@ -54,7 +54,23 @@ ROW = "#FFFFFF"
 ROW_HOVER = "#EEF4FF"
 BORDER = "#E4EAF2"
 ACCENT = "#5C7CFA"
-MAX_PER_GROUP = 10
+MAX_PER_GROUP = 12
+
+
+def _is_action_option(option: dict) -> bool:
+    act = str(option.get("action") or "").strip().lower()
+    oid = str(option.get("id") or "").strip()
+    return (
+        act in ("new_window", "rescan", "cancel")
+        or oid in ("__new__", "__rescan__", "__cancel__")
+        or oid.startswith("__new__:")
+    )
+
+
+def _is_new_window_option(option: dict) -> bool:
+    act = str(option.get("action") or "").strip().lower()
+    oid = str(option.get("id") or "").strip()
+    return act == "new_window" or oid == "__new__" or oid.startswith("__new__:")
 
 
 def _dpi_aware() -> None:
@@ -138,7 +154,7 @@ def _answer_on_desktop(rec: dict, idx: int, draft_prompt: str) -> None:
                     rec["created_session_id"] = str(res["sessionId"])
                 else:
                     rec["desktop_draft_requested"] = bool(res.get("opened"))
-        elif draft_prompt:
+        elif app_kind == "codex" and draft_prompt:
             try:
                 codex_draft.request_draft(str(option.get("cwd") or ""), draft_prompt)
             except (OSError, ValueError):
@@ -460,33 +476,53 @@ def popups() -> int:
         flat_idx = 0
         for g in raw_groups:
             q = g.get("q") or ""
-            kind = g.get("kind") or ("session" if str(g.get("title") or "").startswith("会话区") else "project")
-            accent = "#6488EA" if kind == "project" else "#B8A99A"
-            row_outline = "#E1E9F7" if kind == "project" else "#EAE3D9"
-            row_shadow = "#DCE5F5" if kind == "project" else "#E6DDD0"
-            group_top = y
-            rr(pad, y + 2, pad + 4, y + 16, 2, accent)
-            gx = pad + 11
-            gt = canvas.create_text(gx, y + 9, text=g.get("title") or "", fill=GROUP_TITLE, font=f_group, anchor="w")
-            gx = canvas.bbox(gt)[2] + 8
-            b_text = "项目" if kind == "project" else "无分类对话"
-            b_bg, b_fg = ("#E2ECFF", "#3B5BDB") if kind == "project" else ("#EFEAE2", "#64748B")
-            _, _, gx = pill(gx, y - 2, b_text, b_bg, b_fg, f_badge)
-            n = len(g.get("options") or [])
-            canvas.create_text(W - pad, y + 9, text=f"{n} 条", fill=SUB, font=f_desc, anchor="e")
-            y += 34
+            g_title = str(g.get("title") or "")
+            kind = g.get("kind") or ("session" if g_title.startswith("会话区") else "project")
+            if kind == "project":
+                accent, row_outline, row_shadow = "#6488EA", "#E1E9F7", "#DCE5F5"
+                b_text, b_bg, b_fg = "项目", "#E2ECFF", "#3B5BDB"
+                box_fill, box_outline = "#EEF3FC", "#DCE6F8"
+            elif kind == "action":
+                accent, row_outline, row_shadow = "#12B886", "#D3F0E6", "#CBEAD9"
+                b_text, b_bg, b_fg = "快捷操作", "#E6FCF5", "#0B7285"
+                box_fill, box_outline = "#EFFAF6", "#D3F0E6"
+            else:
+                accent, row_outline, row_shadow = "#B8A99A", "#EAE3D9", "#E6DDD0"
+                b_text = "对话" if any(k in g_title for k in ("活跃", "刚开", "标签", "网页", "最近")) else "无分类对话"
+                b_bg, b_fg = "#EFEAE2", "#64748B"
+                box_fill, box_outline = "#F7F2EC", "#EBE2D6"
 
             raw_opts = g.get("options") or []
             indexed = [(flat_idx + i, o) for i, o in enumerate(raw_opts)]
             if len(indexed) > MAX_PER_GROUP:
-                last_opt = indexed[-1][1]
-                if last_opt.get("action") == "new_window" or str(last_opt.get("id") or "").startswith("__new__:"):
-                    visible = indexed[:MAX_PER_GROUP - 1] + [indexed[-1]]
+                tail_actions = [item for item in indexed if _is_new_window_option(item[1])]
+                non_new = [item for item in indexed if not _is_new_window_option(item[1])]
+                if tail_actions:
+                    keep_n = max(1, MAX_PER_GROUP - len(tail_actions))
+                    visible = non_new[:keep_n] + tail_actions
                 else:
                     visible = indexed[:MAX_PER_GROUP]
             else:
                 visible = indexed
             flat_idx += len(raw_opts)
+
+            real_total = sum(1 for _, o in indexed if not _is_action_option(o))
+            real_visible = sum(1 for _, o in visible if not _is_action_option(o))
+            if kind == "action" or (real_total == 0 and all(_is_action_option(o) for _, o in indexed) and kind != "project"):
+                count_text = f"{len(raw_opts)} 项"
+            elif real_visible < real_total:
+                count_text = f"显示 {real_visible}/{real_total} 条"
+            else:
+                count_text = f"{real_total} 条"
+
+            group_top = y
+            rr(pad, y + 2, pad + 4, y + 16, 2, accent)
+            gx = pad + 11
+            gt = canvas.create_text(gx, y + 9, text=g_title, fill=GROUP_TITLE, font=f_group, anchor="w")
+            gx = canvas.bbox(gt)[2] + 8
+            _, _, gx = pill(gx, y - 2, b_text, b_bg, b_fg, f_badge)
+            canvas.create_text(W - pad, y + 9, text=count_text, fill=SUB, font=f_desc, anchor="e")
+            y += 34
 
             for k, o in visible:
                 row_top = y
@@ -534,8 +570,6 @@ def popups() -> int:
                 drawn.append((q, k, rid, row_outline))
                 y = row_bottom + 9
 
-            box_fill = "#EEF3FC" if kind == "project" else "#F7F2EC"
-            box_outline = "#DCE6F8" if kind == "project" else "#EBE2D6"
             box = rr(pad - 12, group_top - 10, W - pad + 12, y + 6, 24, box_fill, box_outline)
             canvas.tag_lower(box)
             y += 30
@@ -585,7 +619,7 @@ def popups() -> int:
         canvas.config(width=w, height=h)
         if total_h > max_h:
             canvas.config(scrollregion=(0, 0, w, total_h))
-            canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+            win.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
         yy = sh - h - 120 - sum(x.winfo_height() + 10 for x in stack)
         xx = sw - w - 24
         win.geometry(f"{w}x{h}+{max(0, xx)}+{max(0, yy) + 14}")

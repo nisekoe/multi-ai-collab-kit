@@ -173,36 +173,96 @@ def _resolve_dsh_workspace(side: dict, cands: list[dict] | None = None) -> tuple
     return "", cwd, label
 
 
+def list_dsh_workspaces(side: dict) -> list[dict]:
+    """只读列出 DSH workspace.json 中的全部工作区（含默认标记）。"""
+    ws_json = _find_workspace_json(side)
+    if not ws_json:
+        return []
+    try:
+        with open(ws_json, "r", encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return []
+    workspaces = (data.get("tables") or {}).get("workspaces") or {}
+    if not isinstance(workspaces, dict):
+        return []
+    def_id = str((data.get("global") or {}).get("defaultWorkspaceId") or "").strip()
+    out: list[dict] = []
+    for wid, info in workspaces.items():
+        if not isinstance(info, dict):
+            continue
+        title = str(info.get("title") or "").strip() or str(wid)
+        path = str(info.get("path") or "").strip()
+        out.append({
+            "id": str(wid),
+            "title": title,
+            "path": path,
+            "is_default": str(wid) == def_id,
+        })
+    out.sort(key=lambda w: (not w["is_default"], w["title"].casefold(), w["id"]))
+    return out
+
+
+def resolve_dsh_workspace(side: dict, query: str) -> tuple[dict | None, list[dict]]:
+    """按工作区 ID / 精确标题 / 唯一子串解析 DSH 工作区，0 命中或多工作区重名均拒猜。"""
+    raw = str(query or "").strip()
+    if not raw:
+        return None, []
+    items = list_dsh_workspaces(side)
+    for ws in items:
+        if ws["id"] == raw:
+            return ws, [ws]
+    q_low = " ".join(raw.lower().split())
+    exact = [w for w in items if " ".join(w["title"].lower().split()) == q_low]
+    if len(exact) == 1:
+        return exact[0], exact
+    if len(exact) > 1:
+        return None, exact
+    sub = [w for w in items if q_low in " ".join(w["title"].lower().split())]
+    if len(sub) == 1:
+        return sub[0], sub
+    return None, sub
+
+
 def build_new_session_option(
     side: dict,
     cands: list[dict] | None = None,
     *,
     label: str = "＋ 一键在 DSH 新建对话并投递",
     base_desc: str = "优先通过港湾直接建新会话并投递；若港湾未就绪则拉起 DSH 到前台",
+    workspace_id: str = "",
+    cwd: str = "",
+    ws_label: str = "",
 ) -> dict:
     """Build a __new__:dsh card option pinned to the configured workspace and showing default model."""
     raw = side.get("raw") if isinstance(side.get("raw"), dict) else {}
-    workspace_id, cwd, ws_label = _resolve_dsh_workspace(side, cands)
+    if workspace_id or cwd:
+        eff_ws_id = workspace_id.strip()
+        eff_cwd = cwd.strip()
+        eff_label = ws_label.strip() or eff_ws_id or eff_cwd
+    else:
+        eff_ws_id, eff_cwd, eff_label = _resolve_dsh_workspace(side, cands)
 
     desc_parts = [base_desc]
-    if ws_label:
-        desc_parts.append(f"工作区：{ws_label}")
+    if eff_label:
+        desc_parts.append(f"工作区：{eff_label}")
     default_model = read_default_model(side)
     if default_model:
         desc_parts.append(f"当前默认模型：{default_model}")
 
+    opt_id = f"__new__:dsh:{eff_ws_id}" if eff_ws_id else "__new__:dsh"
     opt: dict = {
-        "id": "__new__:dsh",
+        "id": opt_id,
         "label": label,
         "description": "｜".join(desc_parts),
         "tags": ["新建"],
         "action": "new_window",
         "app": "dsh",
     }
-    if workspace_id:
-        opt["workspace_id"] = workspace_id
-    elif cwd:
-        opt["cwd"] = cwd
+    if eff_ws_id:
+        opt["workspace_id"] = eff_ws_id
+    elif eff_cwd:
+        opt["cwd"] = eff_cwd
     preset = str(side.get("agent_preset") or raw.get("agent_preset") or "").strip()
     if preset:
         opt["agent_preset"] = preset

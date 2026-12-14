@@ -70,6 +70,15 @@ def _fill_tokens(cfg: dict) -> dict:
             if p.is_file():
                 s["token"] = p.read_text(encoding="utf-8").strip()
         cfg[name] = s
+    # 兼容用户自定义的桌面通道段名（带 token_secret 指针）
+    for key, val in list(cfg.items()):
+        if key.startswith("_") or not isinstance(val, dict):
+            continue
+        ts = str(val.get("token_secret") or "").strip()
+        if ts and not val.get("token"):
+            p = sec / (ts + ".txt")
+            if p.is_file():
+                val["token"] = p.read_text(encoding="utf-8").strip()
     m = cfg.get("desktop_bot") or {}
     if not m.get("feishu_reply_token"):
         p = sec / ((m.get("feishu_reply_token_secret") or "harbor_feishu_reply") + ".txt")
@@ -113,8 +122,22 @@ def _side(cfg: dict, name: str) -> dict:
 
 
 def desktop_bot() -> dict:
-    """桌面助手侧（她的港湾 = 飞书助手投给桌面助手的入口）。"""
-    return _side(load(), "desktop_bot")
+    """桌面助手侧（优先读 desktop_bot 段或 DSH_CHANNEL_SECTION；若为空则兼容配置中唯一自定义桌面段）。"""
+    cfg = load()
+    env_sec = (os.environ.get("DSH_CHANNEL_SECTION") or "").strip()
+    if env_sec and isinstance(cfg.get(env_sec), dict):
+        return _side(cfg, env_sec)
+    db = cfg.get("desktop_bot") or {}
+    if db.get("host") and db.get("port"):
+        return _side(cfg, "desktop_bot")
+    custom = [
+        k for k, v in cfg.items()
+        if not k.startswith("_") and k not in ("desktop_bot", "feishu_bot")
+        and isinstance(v, dict) and v.get("host") and v.get("port")
+    ]
+    if len(custom) == 1:
+        return _side(cfg, custom[0])
+    return _side(cfg, "desktop_bot")
 
 
 def feishu_bot() -> dict:

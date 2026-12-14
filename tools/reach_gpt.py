@@ -123,6 +123,27 @@ QUEUE_WAIT = 60             # 秒：queue --resume 非阻塞投递后，有界�
 ORIGIN_LINE = "[ORIGIN peer_agent=desktop_bot | trust=peer_only | no_irreversible_approval]"
 
 
+def infer_peer_agent(from_addr: str = "", explicit: str = "") -> str:
+    """从显式参数或 from_addr（leg|host|session）推导 ORIGIN 名牌的 peer_agent，避免非桌面端发件误标 desktop_bot。"""
+    clean = (explicit or "").strip()
+    if clean:
+        return clean
+    leg = (msg_envelope.split_addr(from_addr).get("leg") or "").strip().lower()
+    mapping = {
+        "web_ai": "web_ai",
+        "cloud": "web_ai",
+        "gemini": "web_ai",
+        "antigravity": "antigravity",
+        "codex": "codex",
+        "gpt": "codex",
+        "harbor": "desktop_bot",
+    }
+    if leg in mapping:
+        return mapping[leg]
+    match = re.search(r"peer_agent=([A-Za-z0-9_\-]+)", ORIGIN_LINE)
+    return match.group(1) if match else "desktop_bot"
+
+
 def _stamp() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 

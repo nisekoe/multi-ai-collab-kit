@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "channel": "stable",
   "releasedAt": "2026-12-14",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-1.0.4.zip",
-      "sha256": "14dc13f5f0757185124075176b838c85f8aa1ddf5a06dd02dbc0e4fe09e558a6",
-      "size": 635667
+      "name": "kit-1.1.0.zip",
+      "sha256": "dbfa181f495c628519a5b52936ebeb1a2a2f31b38e9d65b0caa1e8f27d98b16a",
+      "size": 667395
     }
   ],
   "plugins": [],
-  "notes": "v1.0.4: direct --new/--new-window across all platforms, binary reply-card policy (--no-reply), auto from_addr inference, and Antigravity --tail"
+  "notes": "v1.1.0: shared card overhaul across all 4 platforms, Codex global-state project & noise filter, per-project new-window buttons, --project direct send, detached codex_direct escort"
 }

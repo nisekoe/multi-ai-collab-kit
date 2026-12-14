@@ -372,6 +372,8 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-new", action="store_true", help="显式确认允许新建对话（仅用户明确要求新建时使用）")
     ap.add_argument("--confirmed-by", default="", help="显式新建确认人，等价于 --allow-new")
     ap.add_argument("--no-ask", action="store_true", help="非交互模式（找不到目标立即停下，不猜不新建）")
+    ap.add_argument("--ask", action="store_true", help="通过系统通用选窗卡片点选目标网页对话，或一键新建网页对话")
+    ap.add_argument("--card-timeout", type=float, default=300.0, help="等待系统选窗卡片的秒数（默认 300）")
     ap.add_argument("--no-mcp", action="store_true", help="显式不自动挂载 MCP 芯片（新建与续聊均适用）")
     ap.add_argument("--require-mcp", action="store_true", help="强制要求成功选中 MCP 芯片，否则拒发")
     ap.add_argument("--allow-plain-mcp", action="store_true", help="未命中芯片下拉时允许降级纯文本发送")
@@ -575,6 +577,96 @@ def main(argv=None) -> int:
         return rc
 
     args._resolved_title = ""
+    if args.ask and not args.no_ask and not args.url and not args.new:
+        if args.dry_run:
+            print(json.dumps({"ok": True, "dry_run": True, "action": "ask_card", "base_url": base}, ensure_ascii=False, indent=2))
+            return 0
+        import ask_card as _ask_card  # noqa: E402
+        live_tabs: list[dict] = []
+        sidebar_chats: list[dict] = []
+        catalog_items: list[dict] = []
+        try:
+            rc_t, msg_t = _fetch_live_tabs(
+                base,
+                token=token,
+                sender=args.sender or "cli",
+                expand_sidebar=args.expand_sidebar,
+                scroll_rounds=args.scroll_sidebar,
+                wait_sec=12.0,
+            )
+            if rc_t == 0:
+                rd = msg_t.get("result_data") or {}
+                live_tabs = list(rd.get("tabs") or [])
+                sidebar_chats = list(rd.get("sidebar_chats") or [])
+        except Exception:
+            pass
+        try:
+            cat = _get_json(base, "/catalog?limit=30", token=token)
+            catalog_items = list(cat.get("items") or [])
+        except Exception:
+            pass
+
+        seen_urls: set[str] = set()
+        groups: list[dict] = []
+        tab_opts: list[dict] = []
+        for tab in live_tabs:
+            u = str(tab.get("url") or "").strip()
+            if not u or u in seen_urls:
+                continue
+            seen_urls.add(u)
+            title = str(tab.get("title") or "").strip() or u
+            tags = ["当前页"] if tab.get("active") else ["已打开"]
+            tab_opts.append({"id": u, "label": title[:48], "description": u, "tags": tags})
+        if tab_opts:
+            groups.append({"title": "已开网页标签页", "kind": "session", "options": tab_opts})
+
+        recent_opts: list[dict] = []
+        for item in sidebar_chats:
+            u = str(item.get("url") or item.get("conversation_url") or "").strip()
+            if not u or u in seen_urls:
+                continue
+            seen_urls.add(u)
+            title = str(item.get("title") or "").strip() or u
+            recent_opts.append({"id": u, "label": title[:48], "description": u, "tags": ["云端"]})
+        for item in catalog_items:
+            u = str(item.get("conversation_url") or item.get("url") or "").strip()
+            if not u or u in seen_urls:
+                continue
+            seen_urls.add(u)
+            title = str(item.get("title") or "").strip() or u
+            recent_opts.append({"id": u, "label": title[:48], "description": u, "tags": ["链接库"]})
+
+        new_web_opt = {
+            "id": "__new__:browser",
+            "action": "new_window",
+            "app": "browser",
+            "label": "＋ 新建网页对话并投递",
+            "description": "在云端网页 AI 新建一个对话并发送本条消息",
+            "tags": ["新建", "直投"],
+        }
+        recent_opts.append(new_web_opt)
+        groups.append({"title": "云端网页对话", "kind": "session", "options": recent_opts})
+
+        try:
+            picked = _ask_card.choose_from_groups(
+                groups,
+                timeout=args.card_timeout,
+                title="选择接收消息的网页 AI 对话",
+                asker=args.sender or "browser_bridge_cli",
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(json.dumps({"ok": False, "error": "card_unavailable", "detail": str(exc)}, ensure_ascii=False, indent=2))
+            return 5
+        if picked is None:
+            print(json.dumps({"ok": False, "error": "choice_incomplete", "detail": "选窗已取消或超时"}, ensure_ascii=False, indent=2))
+            return 5
+        if picked.get("action") == "new_window" or str(picked.get("id") or "").startswith("__new__:"):
+            args.new = True
+            args.allow_new = True
+        else:
+            args.url = str(picked.get("id") or "")
+            args._resolved_title = str(picked.get("label") or "")
+
     if args.title:
         if args.new:
             print(json.dumps({"ok": False, "error": "conflicting_target", "detail": "--title 与 --new 互斥"}, ensure_ascii=False, indent=2))

@@ -129,6 +129,7 @@ def build_delegate_command(
     from_addr: str = "",
     task_id: str = "",
     cwd: str = "",
+    project: str = "",
     mode: str = "",
     new_chat: bool = False,
     ask: bool = False,
@@ -152,12 +153,16 @@ def build_delegate_command(
         cmd = [py, str(HERE / "reach_dsh.py"), "--file", str(body_file)]
         if mode in ("steer", "queue"):
             cmd += ["--mode", mode]
+        if project:
+            cmd += ["--project", project]
         if new_chat:
             cmd += ["--new", "--no-ask"]
             if cwd:
                 cmd += ["--cwd", cwd]
         elif target_id:
             cmd += ["--session-id", target_id, "--no-ask"]
+        elif browser_title:
+            cmd += ["--title", browser_title, "--no-ask"]
         elif ask:
             cmd.append("--ask")
         else:
@@ -176,6 +181,8 @@ def build_delegate_command(
         cmd = [py, str(HERE / "send_codex.py"), "--file", str(body_file)]
         codex_mode = mode if mode in ("queue", "sync") else "queue"
         cmd += ["--mode", codex_mode]
+        if project:
+            cmd += ["--project", project]
         if new_chat:
             cmd.append("--new")
             if cwd:
@@ -184,6 +191,10 @@ def build_delegate_command(
             cmd += ["--reply-to", reply_to]
         elif confirmed and target_id:
             cmd += ["--thread", target_id, "--confirmed"]
+        elif confirmed and browser_title:
+            cmd += ["--window-title", browser_title, "--confirmed"]
+        elif confirmed and project:
+            cmd.append("--confirmed")
         elif target_id:
             # 仅传 --thread 而不自动伪造 --confirmed；若已绑定 --task 可按原闸复核
             cmd += ["--thread", target_id]
@@ -206,6 +217,8 @@ def build_delegate_command(
     if platform == "antigravity":
         if new_chat:
             cmd = [py, str(HERE / "ask_card.py"), "--from-antigravity", "--new", "--send-file", str(body_file), "--no-wait"]
+            if project:
+                cmd += ["--project", project]
             if cwd:
                 cmd += ["--new-workspace", cwd]
             if from_agent:
@@ -220,7 +233,24 @@ def build_delegate_command(
         if target_id:
             # 直接在进程内委托 AntigravityAdapter.deliver，显式传递 confirmed（绝不隐式升级为 True）
             return ["__inproc__:antigravity_adapter.deliver", target_id], env_extra
+        if confirmed and browser_title:
+            cmd = [py, str(HERE / "ask_card.py"), "--from-antigravity", "--target", browser_title, "--send-file", str(body_file), "--no-wait"]
+            if project:
+                cmd += ["--project", project]
+            if from_agent:
+                cmd += ["--peer-agent", from_agent]
+            if from_addr:
+                cmd += ["--from-addr", from_addr]
+            if no_reply:
+                cmd.append("--no-reply")
+            if dry_run:
+                cmd.append("--dry-run")
+            return cmd, env_extra
         cmd = [py, str(HERE / "ask_card.py"), "--from-antigravity", "--send-file", str(body_file)]
+        if project:
+            cmd += ["--project", project]
+        if cwd:
+            cmd += ["--new-workspace", cwd]
         if from_agent:
             cmd += ["--peer-agent", from_agent]
         if from_addr:
@@ -246,6 +276,8 @@ def build_delegate_command(
             cmd += ["--title", browser_title]
         if task_id:
             cmd += ["--task-id", task_id]
+        if ask and not (new_chat or browser_url):
+            cmd.append("--ask")
         if from_agent:
             cmd += ["--origin", from_agent, "--sender", from_agent]
         if browser_mode:
@@ -283,14 +315,15 @@ def main(argv=None) -> int:
     ap.add_argument("--from-agent", default="", help="发件同僚角色名（自动幂等封装首行 ORIGIN 信任名牌）")
     ap.add_argument("--from-addr", default="", help="完整回程地址（如 antigravity|local|<id>；内部自动同步到 KIT_FROM_ADDR）")
     ap.add_argument("--task-id", default="", help="任务号（用于绑定/复用会话或远端任务包）")
-    ap.add_argument("--cwd", default="", help="新建对话的工作目录（主要供 codex --new 使用）")
+    ap.add_argument("--cwd", default="", help="新建对话的工作目录（主要供 codex / antigravity / dsh --new 使用）")
+    ap.add_argument("--project", default="", help="按项目/工作区名或 ID 定位目标（codex / antigravity / dsh 通用，配 --new 直建或配 --confirmed 直投）")
     ap.add_argument("--mode", default="", help="投递模式（dsh: steer/queue；codex: queue/sync）")
     ap.add_argument("--new", "--new-window", dest="new", action="store_true", help="新建对话并投递首条（dsh / codex / antigravity / browser）")
     ap.add_argument("--allow-new", action="store_true", help="配合 browser --new 显式确认允许新建对话")
     ap.add_argument("--no-reply", action="store_true", help="显式声明无需跨窗回信（回信卡标「无需回信」且不附回传命令；默认完成后回传原窗）")
-    ap.add_argument("--ask", action="store_true", help="目标未指定时弹桌面选窗卡片")
+    ap.add_argument("--ask", action="store_true", help="目标未指定时弹桌面选窗卡片（codex / antigravity / dsh / browser 四端通用）")
     ap.add_argument("--url", default="", help="browser 平台精确对话 URL")
-    ap.add_argument("--title", default="", help="browser 平台按标题模糊匹配唯一对话")
+    ap.add_argument("--title", default="", help="按窗口/对话标题匹配唯一目标（codex / antigravity / dsh / browser 四端通用）")
     ap.add_argument("--browser-mode", default="", help="browser 新建对话要求的页面模式")
     ap.add_argument("--browser-model", default="", help="browser 新建对话要求的模型名")
     ap.add_argument("--wait", type=float, default=0.0, help="browser 平台等待回执秒数")
@@ -344,6 +377,7 @@ def main(argv=None) -> int:
             from_addr=args.from_addr.strip(),
             task_id=args.task_id.strip(),
             cwd=args.cwd.strip(),
+            project=args.project.strip(),
             mode=args.mode.strip().lower(),
             new_chat=bool(args.new),
             ask=bool(args.ask),
@@ -389,6 +423,7 @@ def main(argv=None) -> int:
                 target_id,
                 body,
                 peer_agent=args.from_agent.strip() or "peer",
+                from_addr=args.from_addr.strip() or None,
                 confirmed=is_confirmed,
                 confirmed_by=("collab_send_human_confirmed" if is_confirmed else ""),
                 # 默认插入式投递、忙态不硬拦；发完即验落盘，不阻塞等待完整回复。

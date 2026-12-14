@@ -73,14 +73,15 @@ def _remaining(deadline: float) -> float:
 
 
 def registry_path() -> Path | None:
-    """解析服务登记表路径：COLLAB_SERVICES_FILE ＞ 工作根 _state/services.json ＞ 包内模板。"""
+    """解析服务登记表路径：COLLAB_SERVICES_FILE ＞ 工作根 _state/services.json ＞ 00-config/services.json ＞ 包内模板。"""
     override = (os.environ.get("COLLAB_SERVICES_FILE") or "").strip()
     if override:
         return Path(override).expanduser()
     try:
-        candidate = paths.resolve("_state/services.json", for_write=False)
-        if candidate.is_file():
-            return candidate
+        for rel in ("_state/services.json", "00-config/services.json"):
+            candidate = paths.resolve(rel, for_write=False)
+            if candidate.is_file():
+                return candidate
     except paths.RootError:
         pass
     if TEMPLATE_REGISTRY.is_file():

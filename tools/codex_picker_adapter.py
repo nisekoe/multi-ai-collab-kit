@@ -62,9 +62,15 @@ def _threads(home: Path, host_id: str) -> dict[Address, dict]:
     with closing(_open_readonly(home / "state_5.sqlite")) as con:
         cols = {col["name"] for col in con.execute("PRAGMA table_info(threads)")}
         ms = "updated_at_ms" if "updated_at_ms" in cols else "NULL AS updated_at_ms"
+        proj = "project_id" if "project_id" in cols else "NULL AS project_id"
+        attached = (
+            "attached_thread_parent_id"
+            if "attached_thread_parent_id" in cols
+            else "NULL AS attached_thread_parent_id"
+        )
         rows = con.execute(
             "SELECT id, name, title, cwd, source, archived, updated_at, rollout_path, "
-            f"{ms} FROM threads"
+            f"{ms}, {proj}, {attached} FROM threads"
         ).fetchall()
     records = {address(host_id, row["id"]): dict(row) for row in rows}
     if len(records) != len(rows):
@@ -107,34 +113,305 @@ def _is_cloud(catalog_or_reg: dict) -> bool:
     return kind.casefold() == "chatgpt"
 
 
-def _project_index(home: Path) -> tuple[dict, list]:
-    """Codex 桌面项目分组索引（用户 2026-11-22 截图＋说明，本机实读 state_5.sqlite 验证）。
-    name_by_pid：projects.id(UUID) 与 metadata.codex.chatGptBacking.projectId(g-p-…)→项目名；
-    roots：project_roots.path→项目名（本地对话按 cwd 落根归组）。只读，失败降级返回空。"""
-    name_by_pid: dict = {}
-    roots: list = []
+def _is_subagent_source(source: str) -> bool:
+    """识别 Codex 后台自动拉起的 subagent 子代理会话，避免污染用户可见窗口列表。"""
+    raw = str(source or "").strip()
+    if not raw:
+        return False
+    low = raw.casefold()
+    if low.startswith("subagent"):
+        return True
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and "subagent" in parsed:
+                return True
+        except ValueError:
+            return "subagent" in low
+    return False
+
+
+def _read_global_state(home: Path) -> dict:
+    """只读读取 Codex 桌面端全局状态（优先 .codex-global-state.sqlite，回退 .codex-global-state.json）。"""
+    out = {
+        "local_projects": {},
+        "project_order": [],
+        "thread_assignments": {},
+        "projectless_ids": set(),
+        "legacy_to_app_pid": {},
+    }
+    raw_map: dict[str, object] = {}
+    want_keys = (
+        "local-projects",
+        "project-order",
+        "thread-project-assignments",
+        "projectless-thread-ids",
+        "app-server-project-id-by-legacy-project-id-by-host",
+    )
+    gs_db = home / ".codex-global-state.sqlite"
+    if gs_db.is_file():
+        try:
+            with closing(_open_readonly(gs_db)) as con:
+                placeholders = ",".join("?" for _ in want_keys)
+                rows = con.execute(
+                    f"SELECT key, value FROM settings WHERE scope='global' AND key IN ({placeholders})",
+                    want_keys,
+                ).fetchall()
+            for row in rows:
+                try:
+                    raw_map[row["key"]] = json.loads(row["value"]) if isinstance(row["value"], str) else row["value"]
+                except (ValueError, TypeError):
+                    pass
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+
+    if not raw_map:
+        gs_json = home / ".codex-global-state.json"
+        if gs_json.is_file():
+            try:
+                parsed = json.loads(gs_json.read_text(encoding="utf-8-sig"))
+                if isinstance(parsed, dict):
+                    for k in want_keys:
+                        if k in parsed:
+                            raw_map[k] = parsed[k]
+            except (OSError, ValueError):
+                pass
+
+    lp = raw_map.get("local-projects")
+    if isinstance(lp, dict):
+        out["local_projects"] = lp
+    po = raw_map.get("project-order")
+    if isinstance(po, list):
+        out["project_order"] = [str(x) for x in po if isinstance(x, str) and x.strip()]
+    tpa = raw_map.get("thread-project-assignments")
+    if isinstance(tpa, dict):
+        for tid, info in tpa.items():
+            if not isinstance(tid, str) or not tid.strip():
+                continue
+            pid = info.get("projectId") if isinstance(info, dict) else (info if isinstance(info, str) else "")
+            if isinstance(pid, str) and pid.strip():
+                try:
+                    out["thread_assignments"][_id(tid)] = pid.strip()
+                except ValueError:
+                    pass
+    pl = raw_map.get("projectless-thread-ids")
+    if isinstance(pl, list):
+        for tid in pl:
+            if isinstance(tid, str) and tid.strip():
+                try:
+                    out["projectless_ids"].add(_id(tid))
+                except ValueError:
+                    pass
+    mapping = raw_map.get("app-server-project-id-by-legacy-project-id-by-host")
+    if isinstance(mapping, dict):
+        for host_map in mapping.values():
+            if isinstance(host_map, dict):
+                for legacy_pid, app_pid in host_map.items():
+                    if isinstance(legacy_pid, str) and isinstance(app_pid, str) and legacy_pid and app_pid:
+                        out["legacy_to_app_pid"][legacy_pid] = app_pid
+    return out
+
+
+def _read_state_projects(home: Path) -> list[dict]:
+    """只读读取 state_5.sqlite 的 projects 与 project_roots（按 position 排序）。"""
+    items: list[dict] = []
     try:
         with closing(_open_readonly(home / "state_5.sqlite")) as con:
-            for row in con.execute("SELECT id, name, metadata FROM projects"):
-                pid, name = row["id"], row["name"]
-                if not name:
+            cols = {col["name"] for col in con.execute("PRAGMA table_info(projects)")}
+            pos_expr = "position" if "position" in cols else "rowid AS position"
+            proj_rows = con.execute(
+                f"SELECT id, name, metadata, {pos_expr} FROM projects ORDER BY position ASC, rowid ASC"
+            ).fetchall()
+            roots_by_pid: dict[str, list[str]] = defaultdict(list)
+            rcols = {col["name"] for col in con.execute("PRAGMA table_info(project_roots)")}
+            r_order = "ORDER BY position ASC, rowid ASC" if "position" in rcols else "ORDER BY rowid ASC"
+            for r in con.execute(f"SELECT project_id, path FROM project_roots {r_order}"):
+                if r["project_id"] and r["path"]:
+                    roots_by_pid[str(r["project_id"])].append(str(r["path"]))
+            for row in proj_rows:
+                pid, name = str(row["id"] or "").strip(), str(row["name"] or "").strip()
+                if not pid or not name:
                     continue
-                name_by_pid[pid] = name
+                aliases = {pid}
+                local_pid = ""
                 try:
                     meta = json.loads(row["metadata"] or "{}")
-                    backing = json.loads(meta.get("codex.chatGptBacking", "{}"))
-                    gpid = backing.get("projectId")
-                    if gpid:
-                        name_by_pid[gpid] = name
+                    if isinstance(meta, dict):
+                        lp_id = meta.get("codex.localProjectId")
+                        if isinstance(lp_id, str) and lp_id.strip():
+                            local_pid = lp_id.strip()
+                            aliases.add(local_pid)
+                        backing = json.loads(meta.get("codex.chatGptBacking", "{}"))
+                        gpid = backing.get("projectId") if isinstance(backing, dict) else None
+                        if isinstance(gpid, str) and gpid.strip():
+                            aliases.add(gpid.strip())
                 except (ValueError, TypeError, AttributeError):
                     pass
-            for row in con.execute("SELECT project_id, path FROM project_roots"):
-                nm = name_by_pid.get(row["project_id"])
-                if nm and row["path"]:
-                    roots.append((row["path"], nm))
+                roots = list(roots_by_pid.get(pid, []))
+                items.append({
+                    "id": pid,
+                    "name": name,
+                    "roots": roots,
+                    "cwd": roots[0] if roots else "",
+                    "aliases": aliases,
+                    "local_pid": local_pid,
+                    "position": row["position"] if row["position"] is not None else 999999,
+                })
     except (OSError, ValueError, sqlite3.Error):
         pass
-    return name_by_pid, roots
+    return items
+
+
+def project_context(snapshot: Snapshot) -> dict:
+    """汇总 Codex 桌面侧边栏完整项目清单、排序、显式归属与根目录索引（含 0 会话空项目）。"""
+    gs = _read_global_state(snapshot.home)
+    state_projects = _read_state_projects(snapshot.home)
+    local_projects = gs["local_projects"]
+
+    projects: list[dict] = []
+    alias_to_pid: dict[str, str] = {}
+    by_pid: dict[str, dict] = {}
+
+    if local_projects:
+        order_ids = list(gs["project_order"])
+        for pid in local_projects:
+            if pid not in order_ids:
+                order_ids.append(pid)
+        for pid in order_ids:
+            info = local_projects.get(pid)
+            if not isinstance(info, dict):
+                continue
+            name = str(info.get("name") or "").strip()
+            if not name:
+                continue
+            roots = [str(p) for p in (info.get("rootPaths") or []) if isinstance(p, str) and p.strip()]
+            aliases = {pid}
+            backing = info.get("chatGptBacking")
+            if isinstance(backing, dict) and backing.get("projectId"):
+                aliases.add(str(backing["projectId"]))
+            app_pid = gs["legacy_to_app_pid"].get(pid)
+            if app_pid:
+                aliases.add(app_pid)
+            entry = {
+                "id": pid,
+                "key": f"pid:{pid}",
+                "name": name,
+                "roots": roots,
+                "cwd": roots[0] if roots else "",
+                "aliases": aliases,
+            }
+            projects.append(entry)
+            by_pid[pid] = entry
+
+        # 将 state_5.sqlite 的别名（app_server pid / chatGptBacking）挂载到对应 local-project
+        for sp in state_projects:
+            matched_pid = ""
+            if sp["local_pid"] and sp["local_pid"] in by_pid:
+                matched_pid = sp["local_pid"]
+            else:
+                for p in projects:
+                    if sp["id"] in p["aliases"] or (sp["aliases"] & p["aliases"]):
+                        matched_pid = p["id"]
+                        break
+                if not matched_pid:
+                    sp_roots = {_norm_path(r) for r in sp["roots"] if _norm_path(r)}
+                    for p in projects:
+                        p_roots = {_norm_path(r) for r in p["roots"] if _norm_path(r)}
+                        if label_key(p["name"]) == label_key(sp["name"]) and (not sp_roots or sp_roots == p_roots):
+                            matched_pid = p["id"]
+                            break
+            if matched_pid:
+                target = by_pid[matched_pid]
+                target["aliases"].update(sp["aliases"])
+                for r in sp["roots"]:
+                    if _norm_path(r) and all(_norm_path(x) != _norm_path(r) for x in target["roots"]):
+                        target["roots"].append(r)
+                if not target["cwd"] and target["roots"]:
+                    target["cwd"] = target["roots"][0]
+    else:
+        seen_sig: set[tuple[str, tuple[str, ...]]] = set()
+        for sp in state_projects:
+            sig = (label_key(sp["name"]), tuple(sorted(_norm_path(r) for r in sp["roots"] if _norm_path(r))))
+            if sig in seen_sig and sig[1]:
+                # 合并同名同根目录的历史重复项目别名
+                for existing in projects:
+                    ex_sig = (
+                        label_key(existing["name"]),
+                        tuple(sorted(_norm_path(r) for r in existing["roots"] if _norm_path(r))),
+                    )
+                    if ex_sig == sig:
+                        existing["aliases"].update(sp["aliases"])
+                        break
+                continue
+            seen_sig.add(sig)
+            entry = {
+                "id": sp["id"],
+                "key": f"pid:{sp['id']}",
+                "name": sp["name"],
+                "roots": list(sp["roots"]),
+                "cwd": sp["cwd"],
+                "aliases": set(sp["aliases"]),
+            }
+            projects.append(entry)
+            by_pid[sp["id"]] = entry
+
+    name_by_pid: dict[str, str] = {}
+    proj_roots: list[tuple[str, str, str]] = []
+    roots_by_pid: dict[str, list[str]] = {}
+    for entry in projects:
+        pid, name, roots = entry["id"], entry["name"], entry["roots"]
+        roots_by_pid[pid] = list(roots)
+        for aid in entry["aliases"]:
+            alias_to_pid[aid] = pid
+            name_by_pid[aid] = name
+            roots_by_pid.setdefault(aid, list(roots))
+        for r in roots:
+            proj_roots.append((r, name, pid))
+
+    return {
+        "projects": projects,
+        "by_pid": by_pid,
+        "alias_to_pid": alias_to_pid,
+        "name_by_pid": name_by_pid,
+        "proj_roots": proj_roots,
+        "roots_by_pid": roots_by_pid,
+        "thread_assignments": gs["thread_assignments"],
+        "projectless_ids": gs["projectless_ids"],
+    }
+
+
+def list_projects(snapshot: Snapshot) -> list[dict]:
+    """返回按桌面侧边栏顺序排列的全部 Codex 项目（含 0 会话空项目）。"""
+    return list(project_context(snapshot)["projects"])
+
+
+def resolve_project(snapshot: Snapshot, query: str) -> tuple[dict | None, list[dict]]:
+    """按项目 ID / 精确项目名 / 唯一子串解析本机 Codex 项目，0 命中或多项目重名均拒猜。"""
+    raw = str(query or "").strip()
+    if not raw:
+        return None, []
+    ctx = project_context(snapshot)
+    projects = ctx["projects"]
+    if raw in ctx["alias_to_pid"]:
+        canon = ctx["alias_to_pid"][raw]
+        return ctx["by_pid"][canon], [ctx["by_pid"][canon]]
+    q_key = label_key(raw)
+    exact = [p for p in projects if label_key(p["name"]) == q_key]
+    if len(exact) == 1:
+        return exact[0], exact
+    if len(exact) > 1:
+        return None, exact
+    sub = [p for p in projects if q_key in label_key(p["name"])]
+    if len(sub) == 1:
+        return sub[0], sub
+    return None, sub
+
+
+def _project_index(home: Path) -> tuple[dict, list]:
+    """兼容旧调用：返回 (name_by_pid, roots)。"""
+    dummy = Snapshot("", home, {"lines": []}, {}, {}, {}, {})
+    ctx = project_context(dummy)
+    return ctx["name_by_pid"], [(rp, nm) for rp, nm, _ in ctx["proj_roots"]]
 
 
 def _norm_path(p: str) -> str:
@@ -143,7 +420,7 @@ def _norm_path(p: str) -> str:
 
 
 def _project_of(cat_pid, cwd, name_by_pid, roots) -> str:
-    """显式 catalog.project_id 优先；否则 cwd 最长前缀落 project_roots 归组（镜像桌面侧边栏）。"""
+    """显式 project_id 优先；否则 cwd 最长前缀落 project_roots 归组（镜像桌面侧边栏）。"""
     if cat_pid and cat_pid in name_by_pid:
         return name_by_pid[cat_pid]
     cw = _norm_path(cwd)
@@ -151,7 +428,8 @@ def _project_of(cat_pid, cwd, name_by_pid, roots) -> str:
         return ""
     best, best_len = "", -1
     sep = chr(92)
-    for path, nm in roots:
+    for item in roots:
+        path, nm = item[0], item[1]
         rp = _norm_path(path)
         if rp and (cw == rp or cw.startswith(rp + sep)) and len(rp) > best_len:
             best, best_len = nm, len(rp)
@@ -160,34 +438,8 @@ def _project_of(cat_pid, cwd, name_by_pid, roots) -> str:
 
 def project_groups(snapshot: Snapshot) -> tuple[dict, list, dict]:
     """返回 Codex 桌面项目索引 (name_by_pid, proj_roots, roots_by_pid)，供选窗分组复用。"""
-    name_by_pid: dict = {}
-    proj_roots: list = []
-    roots_by_pid: dict[str, list[str]] = {}
-    try:
-        with closing(_open_readonly(snapshot.home / "state_5.sqlite")) as con:
-            for row in con.execute("SELECT id, name, metadata FROM projects"):
-                pid, name = row["id"], row["name"]
-                if not name:
-                    continue
-                name_by_pid[pid] = name
-                try:
-                    meta = json.loads(row["metadata"] or "{}")
-                    backing = json.loads(meta.get("codex.chatGptBacking", "{}"))
-                    gpid = backing.get("projectId")
-                    if gpid:
-                        name_by_pid[gpid] = name
-                except (ValueError, TypeError, AttributeError):
-                    pass
-            for row in con.execute("SELECT project_id, path FROM project_roots"):
-                pid = row["project_id"]
-                nm = name_by_pid.get(pid)
-                rp = row["path"]
-                if nm and rp:
-                    proj_roots.append((rp, nm, pid))
-                    roots_by_pid.setdefault(pid, []).append(rp)
-    except (OSError, ValueError, sqlite3.Error):
-        pass
-    return name_by_pid, proj_roots, roots_by_pid
+    ctx = project_context(snapshot)
+    return ctx["name_by_pid"], ctx["proj_roots"], ctx["roots_by_pid"]
 
 
 def project_of_thread(
@@ -196,27 +448,46 @@ def project_of_thread(
     name_by_pid: dict,
     proj_roots: list,
     roots_by_pid: dict | None = None,
+    *,
+    context: dict | None = None,
 ) -> tuple[str, str, str]:
     """返回某条会话的 (project_key, project_name, project_root_cwd)；无项目归属时返回 ('', '', '')。"""
+    ctx = context or project_context(snapshot)
+    tid = key[2]
+    if tid in ctx["projectless_ids"]:
+        return "", "", ""
+
     thread = snapshot.threads.get(key) or {}
     cat = snapshot.catalog.get(key) or {}
     cwd = thread.get("cwd") or cat.get("cwd") or ""
-    cat_pid = cat.get("project_id") or ""
     cw = _norm_path(cwd)
     sep = chr(92)
 
-    if cat_pid and cat_pid in name_by_pid:
-        proj_name = name_by_pid[cat_pid]
+    alias_to_pid = ctx["alias_to_pid"]
+    eff_roots_by_pid = roots_by_pid if roots_by_pid is not None else ctx["roots_by_pid"]
+
+    explicit_candidates = (
+        ctx["thread_assignments"].get(tid) or "",
+        str(thread.get("project_id") or "").strip(),
+        str(cat.get("project_id") or "").strip(),
+    )
+    for raw_pid in explicit_candidates:
+        if not raw_pid:
+            continue
+        canon_pid = alias_to_pid.get(raw_pid, raw_pid)
+        proj_name = name_by_pid.get(canon_pid) or name_by_pid.get(raw_pid) or ""
+        if not proj_name:
+            continue
+        pid_roots = eff_roots_by_pid.get(canon_pid) or eff_roots_by_pid.get(raw_pid) or []
         matched_root = ""
         best_len = -1
-        for rp in (roots_by_pid or {}).get(cat_pid, []):
+        for rp in pid_roots:
             nrp = _norm_path(rp)
             if nrp and cw and (cw == nrp or cw.startswith(nrp + sep)) and len(nrp) > best_len:
                 matched_root, best_len = rp, len(nrp)
         if not matched_root:
-            pid_roots = (roots_by_pid or {}).get(cat_pid, [])
             matched_root = pid_roots[0] if pid_roots else cwd
-        return f"pid:{cat_pid}", proj_name, matched_root
+        return f"pid:{canon_pid}", proj_name, matched_root
 
     best_name, best_root, best_pid, best_len = "", "", "", -1
     for item in proj_roots:
@@ -227,7 +498,8 @@ def project_of_thread(
             best_name, best_root, best_pid, best_len = nm, rp, pid, len(nrp)
     if not best_name:
         return "", "", ""
-    proj_key = f"pid:{best_pid}" if best_pid else f"root:{_norm_path(best_root)}"
+    canon_pid = alias_to_pid.get(best_pid, best_pid) if best_pid else ""
+    proj_key = f"pid:{canon_pid}" if canon_pid else f"root:{_norm_path(best_root)}"
     return proj_key, best_name, best_root
 
 
@@ -430,6 +702,10 @@ def verify_target(
         binding = snapshot.bindings.get(key) or {}
         if not binding.get("created_by_kit"):
             return VerifiedTarget("source_exec")
+    if _is_subagent_source(thread.get("source") or ""):
+        return VerifiedTarget("subagent_thread")
+    if str(thread.get("attached_thread_parent_id") or "").strip():
+        return VerifiedTarget("attached_child_thread")
     cwd = thread.get("cwd") or ""
     if workspace_allowed is not None and (not cwd or not workspace_allowed(key, cwd)):
         return VerifiedTarget("workspace_protected")
@@ -498,7 +774,8 @@ def enumerate(
     candidates = []
     now = time.time()
     roles = roles or {}
-    name_by_pid, proj_roots = _project_index(snapshot.home)
+    ctx = project_context(snapshot)
+    name_by_pid, proj_roots, roots_by_pid = ctx["name_by_pid"], ctx["proj_roots"], ctx["roots_by_pid"]
     for key in sorted(snapshot.keys):
         thread = snapshot.threads.get(key, {})
         cat = snapshot.catalog.get(key, {})
@@ -518,6 +795,10 @@ def enumerate(
         title = _display_title(snapshot, key)
         alias = binding.get("alias") or ""
         role = roles.get(key) or ("peer" if verdict.reason is None else "unknown")  # 类别只对合格未标注行推导（GPT复审#2）；显式roles优先；保护/归档行＝unknown，资格闸仍拒
+        proj_key, proj_name, _ = project_of_thread(
+            snapshot, key, name_by_pid, proj_roots, roots_by_pid, context=ctx
+        )
+        eff_pid = proj_key[4:] if proj_key.startswith("pid:") else (cat.get("project_id") or "")
         candidates.append({
             "leg": key[0],
             "hostId": key[1],
@@ -540,8 +821,8 @@ def enumerate(
                 "missingCandidate": bool(cat.get("missing_candidate")),
                 "inCatalog": key in snapshot.catalog,
                 "legacyAlias": _legacy_alias(binding),
-                "projectId": cat.get("project_id") or "",
-                "projectName": _project_of(cat.get("project_id"), thread.get("cwd") or cat.get("cwd") or "", name_by_pid, proj_roots),
+                "projectId": eff_pid,
+                "projectName": proj_name,
             },
         })
     return {

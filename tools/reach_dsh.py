@@ -78,43 +78,111 @@ import msg_envelope as ME  # noqa: E402
 import delivery_receipt as DR  # noqa: E402  回执：送到没、为什么没送到
 
 
+def _norm_dsh_title(value: str) -> str:
+    text = str(value or "").strip().lower()
+    for ch in "【】[]（）()<>《》“”\"'":
+        text = text.replace(ch, " ")
+    return " ".join(text.split())
+
+
+def _resolve_dsh_by_title(cands: list[dict], query: str) -> tuple[str, list[dict]]:
+    """按 DSH 活跃会话标题唯一匹配目标会话，0 命中或重名均拒猜。"""
+    q_norm = _norm_dsh_title(query)
+    if not q_norm:
+        return "", []
+    items = [
+        {"id": str(c.get("sessionId") or ""), "title": str(c.get("title") or "").strip(), "norm": _norm_dsh_title(c.get("title") or "")}
+        for c in (cands or [])
+        if isinstance(c, dict) and c.get("sessionId")
+    ]
+    exact = [it for it in items if it["norm"] == q_norm]
+    if len(exact) == 1:
+        return exact[0]["id"], exact
+    if len(exact) > 1:
+        return "", exact
+    sub = [it for it in items if q_norm in it["norm"]]
+    if len(sub) == 1:
+        return sub[0]["id"], sub
+    return "", sub
+
+
 def _ask_desktop_via_card(m: dict, got: dict, timeout: float = 300.0) -> dict | None:
     """当目标缺失、归档、绑定失效或歧义时，调系统卡片服务请用户选窗、唤起 DSH 新建或重扫。"""
     def _build_groups(cands: list[dict], err_reason: str) -> list[dict]:
         groups: list[dict] = []
-        if cands:
-            opts = []
+        workspaces = dsh_draft.list_dsh_workspaces(m)
+        if len(workspaces) > 1:
+            by_ws: dict[str, list[dict]] = {w["id"]: [] for w in workspaces}
+            unassigned: list[dict] = []
+            ws_path_map = {
+                os.path.normcase(os.path.normpath(w["path"])): w["id"]
+                for w in workspaces if w.get("path")
+            }
             for idx, c in enumerate(cands, 1):
                 title = (c.get("title") or "").strip()
                 created = str(c.get("createdAt") or "").strip()
-                label = title or ("桌面助手对话 #%d" % idx)
-                desc = ("创建于 %s" % created) if created else "活跃 DSH 桌面窗口"
-                opts.append({
+                opt = {
                     "id": c.get("sessionId") or "",
-                    "label": label,
-                    "description": desc,
+                    "label": title or ("桌面助手对话 #%d" % idx),
+                    "description": ("创建于 %s" % created) if created else "活跃 DSH 桌面窗口",
                     "tags": ["活跃"],
                     "action": "pick",
-                })
-            groups.append({"title": "已有活跃 DSH 窗口", "kind": "session", "options": opts})
+                }
+                c_wid = str(c.get("workspaceId") or "").strip()
+                if not c_wid and c.get("cwd"):
+                    c_wid = ws_path_map.get(os.path.normcase(os.path.normpath(str(c["cwd"]))), "")
+                if c_wid in by_ws:
+                    by_ws[c_wid].append(opt)
+                else:
+                    unassigned.append(opt)
+            for w in workspaces:
+                opts = list(by_ws[w["id"]])
+                opts.append(dsh_draft.build_new_session_option(
+                    m, cands,
+                    label=f"＋ 在「{w['title']}」新建 DSH 对话并投递",
+                    workspace_id=w["id"],
+                    cwd=w.get("path") or "",
+                    ws_label=w["title"],
+                ))
+                groups.append({"title": f"工作区 · {w['title']}", "kind": "project", "options": opts})
+            if unassigned:
+                groups.append({"title": "其他活跃 DSH 窗口", "kind": "session", "options": unassigned})
+        else:
+            if cands:
+                opts = []
+                for idx, c in enumerate(cands, 1):
+                    title = (c.get("title") or "").strip()
+                    created = str(c.get("createdAt") or "").strip()
+                    label = title or ("桌面助手对话 #%d" % idx)
+                    desc = ("创建于 %s" % created) if created else "活跃 DSH 桌面窗口"
+                    opts.append({
+                        "id": c.get("sessionId") or "",
+                        "label": label,
+                        "description": desc,
+                        "tags": ["活跃"],
+                        "action": "pick",
+                    })
+                groups.append({"title": "已有活跃 DSH 窗口", "kind": "session", "options": opts})
+        other_opts = [
+            {
+                "id": "__rescan__",
+                "label": "我已在 DSH 打开新窗口，重新扫描并投递",
+                "description": "重新刷新身份并扫描当前活跃的 DSH 窗口",
+                "action": "rescan",
+            },
+            {
+                "id": "__cancel__",
+                "label": "暂不投递（取消）",
+                "description": "本次不发送，稍后再试",
+                "action": "cancel",
+            },
+        ]
+        if len(workspaces) <= 1:
+            other_opts.insert(0, dsh_draft.build_new_session_option(m, cands))
         groups.append({
-            "title": "其他操作" if cands else "当前没有活跃的 DSH 窗口（%s）" % err_reason,
-            "kind": "session",
-            "options": [
-                dsh_draft.build_new_session_option(m, cands),
-                {
-                    "id": "__rescan__",
-                    "label": "我已在 DSH 打开新窗口，重新扫描并投递",
-                    "description": "重新刷新身份并扫描当前活跃的 DSH 窗口",
-                    "action": "rescan",
-                },
-                {
-                    "id": "__cancel__",
-                    "label": "暂不投递（取消）",
-                    "description": "本次不发送，稍后再试",
-                    "action": "cancel",
-                },
-            ],
+            "title": "其他操作" if cands or len(workspaces) > 1 else "当前没有活跃的 DSH 窗口（%s）" % err_reason,
+            "kind": "action",
+            "options": other_opts,
         })
         return groups
 
@@ -260,6 +328,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="只报会投给哪个会话，不真发")
     ap.add_argument("--whoami", action="store_true", help="只报解析结果与依据")
     ap.add_argument("--session-id", help="明确指定目标会话（仍然要过身份校验）")
+    ap.add_argument("--title", default="", help="按活跃 DSH 窗口标题/关键词唯一匹配直投（0 命中或重名一律拒投）")
+    ap.add_argument("--project", default="", help="按 DSH 工作区名/ID 指定目标工作区（配 --new 直建新窗）")
     ap.add_argument("--new", "--new-window", dest="new_window", action="store_true",
                     help="奉命直接通过 Harbor 新建 DSH 窗口并投递（不弹选窗卡；Harbor 不可用时再降级提示或走卡片）")
     ap.add_argument("--cwd", default="", help="配合 --new 指定新建 DSH 会话的工作目录（可选）")
@@ -274,9 +344,10 @@ def main(argv=None) -> int:
     ap.add_argument("--from-addr", default="",
                     help="发件地址 腿|主机|会话（默认 harbor|local|<发件会话>；云端成员可传 web_ai|cloud|mcp）")
     ap.add_argument("--ask", dest="ask", action="store_true",
-                    help="目标缺失/归档/歧义时弹系统选窗卡片请用户点选、唤起 DSH 或重扫")
+                    help="目标缺失/归档/歧义（或 --new 失败）时弹系统选窗卡片请用户点选、唤起 DSH 或重扫")
     ap.add_argument("--no-ask", dest="ask", action="store_false",
-                    help="关闭自动选窗卡片，改为命令行列出候选或直接退出（供纯脚本场景）")
+                    help="显式关闭选窗卡片（默认已关闭；用于覆盖前置 --ask 或纯脚本声明）")
+    ap.set_defaults(ask=False)
     ap.add_argument("--no-reply", action="store_true",
                     help="显式声明无需跨窗回信（回信卡标「无需回信」且不附回传命令；默认要求完成后回传原窗）")
     ap.add_argument("--card-timeout", type=float, default=300.0,
@@ -284,8 +355,11 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     _QUERY["on"] = bool(getattr(args, "whoami", False) or getattr(args, "dry_run", False))
 
-    if args.new_window and (args.session_id or "").strip():
-        print("参数冲突：--new/--new-window 与 --session-id 不能同时使用。")
+    if args.new_window and ((args.session_id or "").strip() or (args.title or "").strip()):
+        print("参数冲突：--new/--new-window 与 --session-id / --title 不能同时使用。")
+        return 2
+    if (args.session_id or "").strip() and (args.title or "").strip():
+        print("参数冲突：--session-id 与 --title 不能同时使用。")
         return 2
 
     text_body = ""
@@ -310,12 +384,29 @@ def main(argv=None) -> int:
         print("  正本：_state\\通道.json；自检：python tools\\channel_params.py")
         return 2
 
+    eff_workspace_id = (args.workspace_id or "").strip()
+    eff_cwd = (args.cwd or "").strip()
+    if (args.project or "").strip():
+        proj_ws, proj_matches = dsh_draft.resolve_dsh_workspace(m, args.project)
+        if proj_ws is None:
+            if not proj_matches:
+                avail = "、".join(w["title"] for w in dsh_draft.list_dsh_workspaces(m)[:12]) or "无"
+                print("未找到名为「%s」的 DSH 工作区。当前工作区：%s" % (args.project, avail))
+                return 2
+            avail = "；".join("%s(%s)" % (w["title"], w["id"][:8]) for w in proj_matches[:8])
+            print("DSH 工作区「%s」命中 %d 个，请指定更精确名称或 ID：%s" % (args.project, len(proj_matches), avail))
+            return 2
+        if not eff_workspace_id:
+            eff_workspace_id = proj_ws["id"]
+        if not eff_cwd and proj_ws.get("path"):
+            eff_cwd = proj_ws["path"]
+
     if args.new_window:
         if _QUERY["on"]:
             params = _resolve_new_session_params(
                 m,
-                cwd=args.cwd,
-                workspace_id=args.workspace_id,
+                cwd=eff_cwd,
+                workspace_id=eff_workspace_id,
                 agent_preset=args.agent_preset,
             )
             print("目标模式：直建新 DSH 窗口（不弹选窗卡）")
@@ -327,8 +418,8 @@ def main(argv=None) -> int:
             return 0
         got, created_res = _create_new_desktop_session(
             m,
-            cwd=args.cwd,
-            workspace_id=args.workspace_id,
+            cwd=eff_cwd,
+            workspace_id=eff_workspace_id,
             agent_preset=args.agent_preset,
         )
         if not got.get("ok"):
@@ -361,17 +452,34 @@ def main(argv=None) -> int:
                 })
                 return 2
     else:
-        got = CP.resolve_desktop_session(m, explicit=(args.session_id or "").strip())
-        if (not got.get("ok")) and args.ask and (not _QUERY["on"]) and not (args.session_id or "").strip():
-            err_try = str(got.get("error") or "")
-            if err_try in ("binding_invalid", "ambiguous", "target_archived", "no_target", "no session"):
-                try:
-                    picked_got = _ask_desktop_via_card(m, got, timeout=args.card_timeout)
-                except Exception as exc:  # noqa: BLE001
-                    print("调系统选窗卡片失败：%s" % exc)
-                    picked_got = None
-                if picked_got is not None:
-                    got = picked_got
+        title_q = (args.title or "").strip()
+        if title_q:
+            probe = CP.resolve_desktop_session(m, explicit="")
+            cands = list(probe.get("candidates") or [])
+            if not cands and probe.get("ok") and probe.get("sessionId"):
+                cands = [{"sessionId": probe["sessionId"], "title": probe.get("title") or ""}]
+            matched_sid, matched_rows = _resolve_dsh_by_title(cands, title_q)
+            if not matched_sid:
+                if not matched_rows:
+                    avail = "、".join(str(c.get("title") or c.get("sessionId", "")[:8]) for c in cands[:8]) or "无"
+                    print("未找到标题匹配「%s」的活跃 DSH 窗口，拒绝盲投。当前活跃：%s" % (title_q, avail))
+                    return 2
+                avail = "；".join("%s(%s)" % (r["title"], r["id"][:8]) for r in matched_rows[:8])
+                print("标题「%s」命中 %d 个活跃 DSH 窗口，请指定更精确标题或改用 --ask：%s" % (title_q, len(matched_rows), avail))
+                return 2
+            got = CP.resolve_desktop_session(m, explicit=matched_sid)
+        else:
+            got = CP.resolve_desktop_session(m, explicit=(args.session_id or "").strip())
+            if (not got.get("ok")) and args.ask and (not _QUERY["on"]) and not (args.session_id or "").strip():
+                err_try = str(got.get("error") or "")
+                if err_try in ("binding_invalid", "ambiguous", "target_archived", "no_target", "no session"):
+                    try:
+                        picked_got = _ask_desktop_via_card(m, got, timeout=args.card_timeout)
+                    except Exception as exc:  # noqa: BLE001
+                        print("调系统选窗卡片失败：%s" % exc)
+                        picked_got = None
+                    if picked_got is not None:
+                        got = picked_got
     if not got.get("ok"):
         err = str(got.get("error") or "")
         detail = str(got.get("detail") or "")

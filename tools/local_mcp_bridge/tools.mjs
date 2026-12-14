@@ -469,23 +469,40 @@ function authorizeMarWriteTargets(parsed, hostsObj, cfg) {
   return { approvedFiles, approvedDirs };
 }
 
+const COLLAB_PLATFORM_ALIASES = {
+  dsh: "dsh",
+  desktop: "dsh",
+  harbor: "dsh",
+  codex: "codex",
+  gpt: "codex",
+  antigravity: "antigravity",
+  ide: "antigravity",
+  browser: "browser",
+  web: "browser",
+  "web-ai": "browser",
+  gemini: "browser",
+  remote: "remote",
+  async: "remote",
+  doorbell: "remote",
+};
+
 function validateCollabTarget(rawTarget) {
   const t = String(rawTarget || "").trim();
   if (!t || /[\r\n\0]/.test(t) || t.includes("..") || t.includes("/") || t.includes("\\")) {
-    return { ok: false, slug: "" };
+    return { ok: false, slug: "", platform: "" };
   }
   if (t.includes("|")) {
     const parts = t.split("|");
     if (parts.length !== 3 || parts.some((p) => !p.trim() || /\s/.test(p))) {
-      return { ok: false, slug: "" };
+      return { ok: false, slug: "", platform: "" };
     }
     const plat = parts[0].trim().toLowerCase();
-    if (!VALID_COLLAB_PLATFORMS.has(plat)) return { ok: false, slug: "" };
-    return { ok: true, slug: plat };
+    if (!VALID_COLLAB_PLATFORMS.has(plat)) return { ok: false, slug: "", platform: "" };
+    return { ok: true, slug: plat, platform: COLLAB_PLATFORM_ALIASES[plat] || plat };
   }
   const plat = t.toLowerCase();
-  if (!VALID_COLLAB_PLATFORMS.has(plat)) return { ok: false, slug: "" };
-  return { ok: true, slug: plat };
+  if (!VALID_COLLAB_PLATFORMS.has(plat)) return { ok: false, slug: "", platform: "" };
+  return { ok: true, slug: plat, platform: COLLAB_PLATFORM_ALIASES[plat] || plat };
 }
 
 const nowIso = () => new Date().toISOString();
@@ -1055,6 +1072,7 @@ export const TOOLS = [
         tier: { type: "string", enum: ["速答", "判断", "详解"], description: "R09 档位标签（默认 判断）" },
         mode: { type: "string", enum: ["steer", "queue"], description: "投递模式（默认 steer，插入式）" },
         cwd: { type: "string", description: "target=codex 或 create_new=true 时指定工作目录（默认 <HUB_ROOT>）" },
+        project: { type: "string", description: "可选：按目标项目/工作区名或 ID 精准定位（支持 codex / antigravity / dsh；配 create_new=true 直接归属该项目新建，解决共享目录串项目问题）" },
         target_window: { type: "string", description: "可选：人类当轮点名的目标会话 ID / 窗口标识；传入即跳过弹卡片直投" },
         create_new: { type: "boolean", description: "可选：true 表示人类当轮已授权新建对话并直投（支持 dsh / codex / antigravity / browser）" },
         no_reply: { type: "boolean", description: "可选：true 表示无需跨窗回信（回信卡标「无需回信」且不附回传命令）；false/省略（默认）表示要求完成后跨窗回传原窗" },
@@ -1562,6 +1580,7 @@ export async function executeTool(tool, args = {}, cfg) {
         if (targetCheck.platform === "browser") sendArgs.push("--allow-new");
       }
       if (args.no_reply) sendArgs.push("--no-reply");
+      if (args.project) sendArgs.push("--project", String(args.project).trim());
       if (args.cwd) sendArgs.push("--cwd", resolveSafePath(args.cwd, false, cfg));
       if (dryRun) sendArgs.push("--dry-run");
       const res = await runProcess(resolvePythonExe(), sendArgs, {

@@ -63,13 +63,17 @@ JOURNAL: Path | None = None
 
 LUA_TOKEN = 0x4
 CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
 MEDIUM_RID = 0x2000
 HIGH_RID = 0x3000
 TOKEN_ASSIGN_PRIMARY = 0x0001
 TOKEN_DUPLICATE = 0x0002
 TOKEN_ADJUST_DEFAULT = 0x0080
-DEFAULT_TURN_TIMEOUT = 420.0
+DEFAULT_IDLE_TIMEOUT = 600.0
+DEFAULT_MAX_TURN_WALL = 7200.0
+DEFAULT_ACCEPT_WAIT = 45.0
+DEFAULT_TURN_TIMEOUT = DEFAULT_IDLE_TIMEOUT
 
 
 def default_journal_path() -> Path:
@@ -213,11 +217,56 @@ def _relaunch_inner(argv, wait_s):
         win._close(proc.hProcess)
 
 
+def _launch_inner_detached(argv):
+    """以 LUA Medium 非提权令牌启动脱钩后台 worker，不阻塞等待、不弹黑窗。"""
+    exe = sys.executable
+    script = str(Path(__file__).resolve())
+    rid, elev = _current_token_state()
+    if rid == MEDIUM_RID and elev == 0:
+        env = dict(os.environ)
+        env.pop("ELECTRON_RUN_AS_NODE", None)
+        proc = subprocess.Popen(
+            [exe, script, *argv],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            close_fds=True,
+            creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+        )
+        return int(proc.pid)
+    win = _win()
+    cmdline = subprocess.list2cmdline([exe, script, *argv])
+    startup = codex_draft.StartupInfo()
+    startup.cb = ctypes.sizeof(startup)
+    startup.lpDesktop = r"WinSta0\Default"
+    proc = codex_draft.ProcessInformation()
+    cmdbuf = ctypes.create_unicode_buffer(cmdline)
+    flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    env = None
+    if "ELECTRON_RUN_AS_NODE" in os.environ:
+        entries = [f"{k}={v}" for k, v in sorted(os.environ.items()) if k.upper() != "ELECTRON_RUN_AS_NODE"]
+        env = ctypes.create_unicode_buffer("\0".join(entries) + "\0\0")
+        flags |= CREATE_UNICODE_ENVIRONMENT
+    with _lua_medium_token() as token:
+        if not win._create_process(token, exe, cmdbuf, None, None, False, flags, env, None,
+                                   ctypes.byref(startup), ctypes.byref(proc)):
+            raise codex_draft._win_error("CreateProcessAsUserW(detached)")
+    pid = int(proc.dwProcessId)
+    win._close(proc.hThread)
+    win._close(proc.hProcess)
+    return pid
+
+
 class RpcRejection(Exception):
     def __init__(self, method, error):
         self.method = method
         self.code = error.get("code")
         super().__init__(f"{method} rejected: {self.code} {error.get('message', '')}")
+
+
+class IdleTimeoutError(TimeoutError):
+    """app-server 连续超过 idle_timeout 零事件时抛出；上游应先查 rollout 日志确认状态，勿盲目重投。"""
 
 
 class AppServer:
@@ -274,11 +323,52 @@ class AppServer:
             "name": "kit_codex_direct", "title": "Codex Direct Send", "version": "1.0.0"}}, timeout=25)
         self._write({"method": "initialized"})
 
-    def completed(self, thread_id, turn_id, timeout):
-        event = self._wait(lambda it: it.get("method") == "turn/completed"
-                           and it.get("params", {}).get("threadId") == thread_id
-                           and it["params"].get("turn", {}).get("id") == turn_id, timeout)
-        return event["params"]["turn"]
+    def completed(self, thread_id, turn_id, idle_timeout=DEFAULT_IDLE_TIMEOUT,
+                  max_wall=DEFAULT_MAX_TURN_WALL, on_event=None):
+        """等待 turn/completed：采用无事件空闲心跳超时（有事件即刷新，长线任务不腰斩）＋超长防僵尸硬顶。"""
+        started = time.monotonic()
+        last_event = started
+        last_beat = started
+        event_count = 0
+        while True:
+            now = time.monotonic()
+            rem_idle = idle_timeout - (now - last_event)
+            rem_wall = max_wall - (now - started)
+            if rem_idle <= 0:
+                raise IdleTimeoutError(
+                    f"idle_timeout: 连续 {int(idle_timeout)}s 零事件（此前已收 {event_count} 条事件）；"
+                    "请先查看对方会话 rollout 日志确认状态，勿盲目重投"
+                )
+            if rem_wall <= 0:
+                raise TimeoutError(
+                    f"max_wall: 超过防僵尸硬上限 {int(max_wall)}s（已收 {event_count} 条事件）；"
+                    "请查看对方 rollout 日志确认状态"
+                )
+            wait_slice = max(0.01, min(rem_idle, rem_wall, 1.0))
+            try:
+                item = self.events.get(timeout=wait_slice)
+            except queue.Empty:
+                continue
+            if isinstance(item, Exception):
+                raise item
+            now = time.monotonic()
+            last_event = now
+            event_count += 1
+            if (item.get("method") == "turn/completed"
+                    and item.get("params", {}).get("threadId") == thread_id
+                    and item["params"].get("turn", {}).get("id") == turn_id):
+                if on_event is not None:
+                    try:
+                        on_event(event_count, "turn/completed")
+                    except Exception:
+                        pass
+                return item["params"]["turn"]
+            if on_event is not None and (now - last_beat) >= 15.0:
+                last_beat = now
+                try:
+                    on_event(event_count, str(item.get("method") or ""))
+                except Exception:
+                    pass
 
     def close(self):
         try:
@@ -312,7 +402,8 @@ def verify_rollout(thread, thread_id, body):
     return str(path), len(nonempty_reply), head
 
 
-def _worker_send(message_id, body, work, title, turn_timeout, digest, attempt=""):
+def _worker_send(message_id, body, work, title, idle_timeout, digest, attempt="",
+                 max_wall=DEFAULT_MAX_TURN_WALL, open_desktop_after=False):
     # 占位已由调用方 send_once 在写中转文件前原子完成；worker 只读取已占位条目并执行，不再 claim。
     conn = open_journal()
     try:
@@ -361,8 +452,16 @@ def _worker_send(message_id, body, work, title, turn_timeout, digest, attempt=""
                 turn_params["effort"] = defaults["effort"]
             turn = server.request("turn/start", turn_params, timeout=25)["turn"]
             turn_id = turn["id"]
-            update(conn, entry, phase="accepted", state="queued", turnId=turn_id)
-            completion = server.completed(tid, turn_id, turn_timeout)
+            now_ts = time.time()
+            update(conn, entry, phase="accepted", state="queued", turnId=turn_id,
+                   acceptedAt=now_ts, lastEventAt=now_ts, eventCount=0,
+                   idleTimeout=idle_timeout, maxWall=max_wall)
+
+            def _on_event(cnt, method):
+                update(conn, entry, lastEventAt=time.time(), eventCount=cnt, lastEventMethod=method[:80])
+
+            completion = server.completed(tid, turn_id, idle_timeout=idle_timeout,
+                                          max_wall=max_wall, on_event=_on_event)
             update(conn, entry, turnStatus=completion.get("status"))
             if completion.get("status") != "completed":
                 update(conn, entry, phase="turn_failed", state="queued",
@@ -377,6 +476,12 @@ def _worker_send(message_id, body, work, title, turn_timeout, digest, attempt=""
             update(conn, entry, phase="app_server_rejected",
                    state="refused" if not entry.get("turnId") else "queued", error=str(exc)[:250])
             return (6 if not entry.get("creationStarted") else 5), entry
+        except IdleTimeoutError as exc:
+            update(conn, entry, phase="idle_timeout",
+                   state="queued" if entry.get("turnId") else "unknown",
+                   error=str(exc)[:250],
+                   hint="连续零事件判定疑似卡死：请先查看对方 rollout 日志确认状态，勿盲目重投")
+            return 5, entry
         except Exception as exc:
             update(conn, entry, phase="error", error=f"{type(exc).__name__}: {exc}"[:250])
             return (5 if (entry.get("threadId") or entry.get("creationStarted")) else 2), entry
@@ -387,6 +492,12 @@ def _worker_send(message_id, body, work, title, turn_timeout, digest, attempt=""
                 except Exception as exc:
                     update(conn, entry, closeError=f"{type(exc).__name__}: {exc}"[:250])
             update(conn, entry, finishedAt=time.time())
+            tid_done = entry.get("threadId")
+            if open_desktop_after and tid_done and entry.get("backendExit") is not None:
+                try:
+                    _open_desktop(tid_done, entry, message_id, digest)
+                except Exception:
+                    pass
     finally:
         conn.close()
 
@@ -567,7 +678,11 @@ def _report_receipt(entry, tid):
 
 
 def send_once(message_id, body, cwd, *, title="", open_desktop=True, dry_run=False,
-              turn_timeout=DEFAULT_TURN_TIMEOUT, digest=None):
+              turn_timeout=None, idle_timeout=DEFAULT_IDLE_TIMEOUT,
+              max_wall=DEFAULT_MAX_TURN_WALL, wait_for_completion=True,
+              accept_timeout=DEFAULT_ACCEPT_WAIT, digest=None):
+    if turn_timeout is not None:
+        idle_timeout = float(turn_timeout)
     if os.name != "nt":
         return 2, {"state": "unknown", "phase": "not_windows", "error": "Codex 直投需要 Windows 桌面宿主"}
     work = Path(cwd).expanduser().resolve()
@@ -576,16 +691,16 @@ def send_once(message_id, body, cwd, *, title="", open_desktop=True, dry_run=Fal
     if not codex.default_workspace_allowed((reach_gpt.LOCAL_HOST_ID, ""), str(work)):
         return 6, {"state": "refused", "phase": "protected_cwd", "error": "禁止在受保护目录新建协作窗口"}
     title = " ".join(str(title or "").split())[:60]
-    # digest＝不可变输入身份哈希（调用方可传稳定值，避免易变信封 msgId 破坏重放）；未传退回 sha256(body)。
     if digest is None:
         digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     if dry_run:
         return 0, {"dryRun": True, "messageId": message_id, "sha256": digest, "cwd": str(work),
-                   "title": title, "config": config_defaults(), "turnTimeout": turn_timeout,
-                   "plan": "caller claim→isolated transit→LUA relaunch→initialize→thread/start→name/set→turn/start→completed→thread/read→verify rollout→desktop open same ID"}
+                   "title": title, "config": config_defaults(),
+                   "idleTimeout": idle_timeout, "maxWall": max_wall,
+                   "waitForCompletion": bool(wait_for_completion),
+                   "plan": "caller claim→isolated transit→LUA worker(idle-heartbeat)→initialize→thread/start→name/set→turn/start→(detached queue returns on accepted | sync waits idle-heartbeat)→verify rollout→desktop open same ID"}
     if not body.strip():
         return 6, {"state": "refused", "phase": "empty_body", "error": "正文为空"}
-    # 先按不可变输入原子占位（写任何中转文件之前）；同号已占位→直接返回原回执，零启动、零中转写。
     attempt = uuid4().hex[:8]
     conn = open_journal()
     try:
@@ -597,25 +712,63 @@ def send_once(message_id, body, cwd, *, title="", open_desktop=True, dry_run=Fal
         if not fresh:
             entry["replayed"] = True
             return _state_code(entry), entry
-        update(conn, entry, attemptId=attempt)  # 拉 worker 前固定本次尝试身份，交接严格核对
+        update(conn, entry, attemptId=attempt, detached=not wait_for_completion,
+               idleTimeout=idle_timeout, maxWall=max_wall)
     finally:
         conn.close()
-    # 仅胜出的一次尝试写中转文件，且按尝试隔离（同号并发不共用正文/结果文件）。
     safe = hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:16]
     rf = paths.resolve(f"_local/tmp/codex_direct_result_{safe}_{attempt}.json", for_write=True)
     bf = paths.resolve(f"_local/tmp/codex_direct_body_{safe}_{attempt}.txt", for_write=True)
     rf.parent.mkdir(parents=True, exist_ok=True)
     bf.write_text(body, encoding="utf-8", newline="\n")
     argv = ["_inner", "--message-id", message_id, "--body-file", str(bf), "--cwd", str(work),
-            "--title", title, "--result-file", str(rf), "--turn-timeout", str(turn_timeout),
+            "--title", title, "--result-file", str(rf),
+            "--idle-timeout", str(idle_timeout), "--max-wall", str(max_wall),
             "--digest", digest, "--attempt", attempt]
+    if not wait_for_completion and open_desktop:
+        argv.append("--open-desktop")
     try:
+        if not wait_for_completion:
+            worker_pid = _launch_inner_detached(argv)
+            deadline = time.monotonic() + accept_timeout
+            ready_phases = {"accepted", "verified", "turn_failed", "app_server_rejected", "idle_timeout", "error"}
+            entry = None
+            while time.monotonic() < deadline:
+                conn = open_journal()
+                try:
+                    entry = read_receipt(conn, message_id, digest)
+                except ValueError:
+                    entry = None
+                finally:
+                    conn.close()
+                if entry is not None and entry.get("phase") in ready_phases:
+                    break
+                time.sleep(0.25)
+            if entry is None:
+                entry = {"state": "unknown", "phase": "detached_no_result", "messageId": message_id, "workerPid": worker_pid}
+                code = 5
+            else:
+                entry["workerPid"] = worker_pid
+                entry["detached"] = True
+                ph = entry.get("phase")
+                if ph == "verified" and entry.get("state") == "consumed":
+                    code = 0
+                elif ph == "accepted" and entry.get("state") == "queued" and entry.get("threadId"):
+                    code = 0
+                elif entry.get("state") == "refused":
+                    code = 6
+                else:
+                    code = 5
+            tid = entry.get("threadId")
+            _report_receipt(entry, tid)
+            return code, entry
+
         rid, elev = _current_token_state()
         if rid == MEDIUM_RID and elev == 0:
-            code, entry = _worker_send(message_id, body, work, title, turn_timeout, digest, attempt)
+            code, entry = _worker_send(message_id, body, work, title, idle_timeout, digest, attempt, max_wall=max_wall)
             rf.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
         else:
-            code = _relaunch_inner(argv, turn_timeout + 60)
+            code = _relaunch_inner(argv, max_wall + 60)
             # 以占位库为权威：先查当前占位（校验编号＋摘要），再采用匹配本次尝试的结果；
             # 不采信可能过期/错号的中转结果文件。
             conn = open_journal()
@@ -728,7 +881,10 @@ def main(argv=None):
     s.add_argument("--title", default="")
     s.add_argument("--no-desktop", action="store_true")
     s.add_argument("--dry-run", action="store_true")
-    s.add_argument("--turn-timeout", type=float, default=DEFAULT_TURN_TIMEOUT)
+    s.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT)
+    s.add_argument("--max-wall", type=float, default=DEFAULT_MAX_TURN_WALL)
+    s.add_argument("--turn-timeout", type=float, default=None, help="旧参数别名，等同于 --idle-timeout")
+    s.add_argument("--detach", action="store_true", help="受理即返、脱钩后台护送（对应 queue 模式）")
     s.add_argument("--result-file")
     i = sub.add_parser("_inner")
     i.add_argument("--message-id", required=True)
@@ -736,7 +892,10 @@ def main(argv=None):
     i.add_argument("--cwd", required=True)
     i.add_argument("--title", default="")
     i.add_argument("--result-file", required=True)
-    i.add_argument("--turn-timeout", type=float, default=DEFAULT_TURN_TIMEOUT)
+    i.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT)
+    i.add_argument("--max-wall", type=float, default=DEFAULT_MAX_TURN_WALL)
+    i.add_argument("--turn-timeout", type=float, default=None)
+    i.add_argument("--open-desktop", action="store_true")
     i.add_argument("--digest", required=True)
     i.add_argument("--attempt", default="")
     sm = sub.add_parser("smoke")
@@ -756,7 +915,12 @@ def main(argv=None):
         return self_check()
     if args.action == "_inner":
         body = Path(args.body_file).read_text(encoding="utf-8")
-        code, entry = _worker_send(args.message_id, body, Path(args.cwd).resolve(), args.title, args.turn_timeout, args.digest, args.attempt)
+        eff_idle = args.turn_timeout if args.turn_timeout is not None else args.idle_timeout
+        code, entry = _worker_send(
+            args.message_id, body, Path(args.cwd).resolve(), args.title,
+            eff_idle, args.digest, args.attempt,
+            max_wall=args.max_wall, open_desktop_after=bool(args.open_desktop),
+        )
         Path(args.result_file).write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
         print(json.dumps(entry, ensure_ascii=False))
         return code
@@ -773,7 +937,8 @@ def main(argv=None):
         body = Path(args.file).read_text(encoding="utf-8-sig") if args.file else (args.text or "")
         code, entry = send_once(args.message_id, body, args.cwd, title=args.title,
                                 open_desktop=not args.no_desktop, dry_run=args.dry_run,
-                                turn_timeout=args.turn_timeout)
+                                turn_timeout=args.turn_timeout, idle_timeout=args.idle_timeout,
+                                max_wall=args.max_wall, wait_for_completion=not args.detach)
         if args.result_file:
             Path(args.result_file).write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
         print(json.dumps(entry, ensure_ascii=False))

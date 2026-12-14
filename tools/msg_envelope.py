@@ -72,10 +72,15 @@ def infer_from_addr(explicit: str = "", *, from_session: str = "") -> str:
     """
     raw = (explicit or "").strip()
     if raw:
-        return normalize_addr(raw) or raw
+        norm_raw = normalize_addr(raw)
+        if norm_raw:
+            return norm_raw
+        return ""
     env_addr = (os.environ.get("KIT_FROM_ADDR") or "").strip()
     if env_addr:
-        return normalize_addr(env_addr) or env_addr
+        norm_env = normalize_addr(env_addr)
+        if norm_env:
+            return norm_env
     sess = (from_session or "").strip()
     if sess:
         return addr("harbor", "local", sess)
@@ -100,9 +105,9 @@ def reply_card(from_addr: str, *, to_addr: str = "", sender_title: str = "",
         clean_title = " ".join(str(sender_title or "").split())[:48]
         if clean_title:
             parts.append(f"发件窗：{clean_title}")
-        safe_from = cli_safe_addr(from_addr)
-        if safe_from:
-            parts.append(f"来件：{safe_from}")
+        norm_from = normalize_addr(from_addr)
+        if norm_from:
+            parts.append(f"来件：{cli_safe_addr(norm_from)}")
         return "〔回信卡｜" + "｜".join(parts) + "〕"
 
     src = split_addr(from_addr)
