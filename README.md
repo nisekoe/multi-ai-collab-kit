@@ -1,4 +1,4 @@
-# multi-ai-collab-kit v1.0.2
+# multi-ai-collab-kit v1.1.0
 
 > **一体化多 AI 协作总套件**：将 **Hub 核心治理框架（原 `multi-ai-rules` / MAR 分层规则同步）** 与 **多端异构 AI 活窗＋云端实时互联工具链** 完整合体——一个仓库搞定「极速搭 Hub → AI 助手自助迁移/建库 → 纳入新平台标准流 → 五端跨平台互联 → 云端网页 AI 实时直连」。
 
@@ -35,11 +35,11 @@ python tools/channel_params.py
 >
 > **两种分发成品覆盖面**：
 > - **Python wheel（`python -m pip install .`）**：包含核心 Python CLI（`mack-init-hub`、`mack-mar`、`mack-onboard`、`mack-send`、`mack-browser-bridge`、`mack-browser-send`）及内置 Hub/MAR 模板；
-> - **完整源码包（`kit-1.0.2.zip` / `git clone`）**：在 Python CLI 之外，完整包含 Node.js Super-MCP（`tools/local_mcp_bridge/`）、Chrome/Edge 扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）与 Windows 第二桌面脚本（`extras/second-desktop/`）。
+> - **完整源码包（`kit-1.1.0.zip` / `git clone`）**：在 Python CLI 之外，完整包含 Node.js Super-MCP（`tools/local_mcp_bridge/`）、Chrome/Edge 扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）与 Windows 第二桌面脚本（`extras/second-desktop/`）。
 
 ---
 
-## 一、v1.0.2 五大核心能力
+## 一、v1.1.0 五大核心能力
 
 ### 1. Hub 核心区一键部署 ＋ AI 引导搭建/迁移（整合原 `multi-ai-rules`）
 - 内置完整 **MAR 规则同步引擎**（`tools/mar.py` + `tools/mar_core.py` + `bin/mar.cmd`）：常驻核心规矩压在千字以内，其余拆成按需读取的场景包（投递/收工/查找）；改一处 `mar bump` 自动生成净差异，`mar sync --write` 一键同步全队；AI 互改规则/角色卡经 `mar patch`（锁死 `PROTECTED` 身份段、写前快照、`mar rollback` 一键撤回）；`mar scan` / `mar find` 统一索引历史库与工具库。

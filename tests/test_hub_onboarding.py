@@ -128,6 +128,29 @@ class HubAndOnboardingTest(unittest.TestCase):
                 MR.validate_release_files([REPO / pid_json])
             self.assertIn("运行态文件", str(ctx3.exception))
 
+    def test_make_release_content_privacy_scan(self):
+        sys.path.insert(0, str(REPO / "tools"))
+        import make_release as MR
+        sample_root = self.tmp / "scan_repo"
+        sample_root.mkdir(parents=True)
+        clean_file = sample_root / "clean.md"
+        clean_file.write_text(
+            "示例路径 C:\\Users\\<you>\\hub ，邮箱 user@example.com ，占位 token = \"your-placeholder-token\"\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(MR.scan_release_contents([clean_file], repo_root=sample_root), [])
+
+        dirty_file = sample_root / "dirty.md"
+        dirty_file.write_text(
+            "泄露密钥 sk-abcdefghijklmnopqrstuvwxyz1234\n真实路径 C:\\Users\\real_person\\secret\n私密代号 secret_nickname_xyz\n",
+            encoding="utf-8",
+        )
+        issues = MR.scan_release_contents([dirty_file], deny_terms=["secret_nickname_xyz"], repo_root=sample_root)
+        joined = "\n".join(issues)
+        self.assertIn("凭据格式", joined)
+        self.assertIn("个人目录路径", joined)
+        self.assertIn("命中库外敏感词清单", joined)
+
     def test_mcp_mar_exec_rejects_readonly_check_inbox_and_targets(self):
         node_bin = shutil.which("node")
         if not node_bin:
