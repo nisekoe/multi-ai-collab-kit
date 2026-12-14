@@ -4,7 +4,7 @@
 
 **マルチ AI ワークフローのための統一ガバナンス・階層ルール同期・クロスプラットフォーム連携ツールキット**
 
-[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)](VERSION)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Node.js](https://img.shields.io/badge/node.js-20%2B%20(任意)-339933.svg)](tools/local_mcp_bridge/README.md)
@@ -111,7 +111,7 @@ CLI コマンド（`mack-init-hub`、`mack-mar`、`mack-onboard`、`mack-send` �
 python -m pip install .
 ```
 
-> **配布形式の違い**：`pip` で入る wheel には Python CLI と内蔵テンプレートが含まれます。Node.js ローカル Super-MCP・ブラウザ拡張・DSH プラグイン・Windows セカンドデスクトップ用スクリプトも利用する場合は、`git clone` またはフルソースアーカイブ（`kit-1.1.0.zip`）をご利用ください。
+> **配布形式の違い**：`pip` で入る wheel には Python CLI と内蔵テンプレートが含まれます。Node.js ローカル Super-MCP・ブラウザ拡張・DSH プラグイン・Windows セカンドデスクトップ用スクリプトも利用する場合は、`git clone` またはフルソースアーカイブ（`kit-1.1.1.zip`）をご利用ください。
 
 ---
 

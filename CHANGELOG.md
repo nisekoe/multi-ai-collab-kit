@@ -1,5 +1,19 @@
 # 变更记录
 
+## 1.1.1（2026-12-14）
+
+- **A. 全量审计稳定性加固（Super-MCP / 跨窗投递 / 浏览器扩展 / MAR 脚本）**：
+  - **本地 Super-MCP 与 Cloudflare Worker（`tools/local_mcp_bridge/`）**：修复 `fast_search` / `quick_outline` 调用 `cfg.fastCliPath` 传参错位；Worker `GET /mcp` 补齐 `mcp-session-id` 请求与 SSE 响应头透传；`server.mjs` 加固 Windows 并发读写 `sessions.json`（内存缓存 + 锁退避安全替换，绝不误清空）；`ws_bridge.mjs` 与 `cf_worker/worker.mjs` 增加 30s 心跳断线自愈与断连立即 503 止损；Windows 超时与 `bg_job(kill)` 升级为 `taskkill /T /F` 整树清理。
+  - **跨窗投递与弹窗卡片（`tools/ask_card.py` / `tools/card_service.py` / `tools/msg_envelope.py` / `tools/collab_send.py`）**：修复 Antigravity 桌面选窗卡点「新建窗口」时因附加字段引发的 `ValueError` 崩溃；云端回信卡目标映射将 `harbor` 对齐 `dsh`；卡片网页兜底页补齐 HTML 转义、`parse_qs` 查询解析与建窗联动；补齐 `collab_send` 反重力分支 `--dry-run` 透传。
+  - **网页 AI 桥接与浏览器扩展（`extensions/web-ai-bridge/background.js` / `tools/browser_bridge_cli.py`）**：扩展领出任务后全分支加统一 `ackOnce` 异常兜底，避免异常时卡死 90 秒；精准识别真正 `/app` 空白首页防误复用 `/devmode` 等非对话页；`chrome.alarms` 周期调整至 MV3 合规 `0.5` 分钟；CLI `--file` 兼容 UTF-8 BOM，`--archive-missing` 在扩展离线时快速退出不再逐条干等。
+  - **MAR 与 Windows 入口（`bin/mar.cmd` / `tools/mar_core.py`）**：`bin/mar.cmd` 补齐 `PYTHONUTF8=1` 与 `PYTHONIOENCODING=utf-8`，清理未用导入。
+- **B. 发版安全门禁增强与规则精华合流**：
+  - `tools/make_release.py`：文件名门禁新增拦截 `cf_worker/wrangler.toml` 与 `.secrets.json` / `.tokens.json`；吸收原 `multi-ai-rules` 的正文隐私正则扫描（凭据格式、非占位密钥赋值、真实个人路径、真实邮箱及 `--deny-file` 库外词表），支持 `python tools/make_release.py --check-only` 独立预检。
+  - `templates/hub_mar/packs/收工包.md`：补齐「方案 → 落实 → 固化」三态追踪规范。
+- **C. 成熟开源三语文档体系（English / 简体中文 / 日本語）**：
+  - 新增并全面对齐 `README.md`、`README.zh-CN.md`、`README.ja.md`、`CONTRIBUTING.md`、`SECURITY.md` 以及英文核心文档链 `docs/en/SETUP.md`、`docs/en/GOVERNANCE.md`、`docs/en/SANITIZATION.md`，同步完善 `pyproject.toml` 项目描述。
+- **D. 回归测试**：新增并发 `sessions.json`、Worker 透传与断线 503、`fastCliPath`、反重力新建卡防崩、`dsh` 回信卡映射、卡片网页转义及发版正文隐私扫描等回归单测，全量 203 项单测与 8 组独立脚本测试全部通过。
+
 ## 1.1.0（2026-12-14）
 
 - **A. 通用选窗卡片服务升级（四方普惠：`tools/card_service.py`）**：

@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "channel": "stable",
   "releasedAt": "2026-12-14",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-1.1.0.zip",
-      "sha256": "dbfa181f495c628519a5b52936ebeb1a2a2f31b38e9d65b0caa1e8f27d98b16a",
-      "size": 667395
+      "name": "kit-1.1.1.zip",
+      "sha256": "caec8bff721085c1d389bc9efd4bb17d05b71f37aeee78bc4d849b68407d2e76",
+      "size": 695071
     }
   ],
   "plugins": [],
-  "notes": "v1.1.0: shared card overhaul across all 4 platforms, Codex global-state project & noise filter, per-project new-window buttons, --project direct send, detached codex_direct escort"
+  "notes": "v1.1.1: audit hardening across Super-MCP/delivery/browser extension/MAR, release content privacy scan gate, closeout tri-state, and EN/ZH/JA mature docs"
 }

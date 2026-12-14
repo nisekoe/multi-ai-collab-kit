@@ -49,7 +49,7 @@ python tools/collab_send.py --list-platforms
 
 如需安装命令行入口，先创建并激活虚拟环境，再运行 `python -m pip install .`。安装后可在任意目录使用 `mack-init-hub`、`mack-init-rules`、`mack-mar`、`mack-onboard`、`mack-send`、`mack-browser-bridge` 和 `mack-browser-send`。
 
-> **两种成品覆盖面说明**：`pip` 安装的 wheel 包含 Python 核心 CLI 与内置 Hub/MAR 模板；若需同时使用 Node.js 本地 Super-MCP（`tools/local_mcp_bridge/`）、浏览器桥接扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）或 Windows 第二桌面脚本（`extras/second-desktop/`），请直接下载完整源码包（`kit-1.1.0.zip`）或 `git clone` 仓库。
+> **两种成品覆盖面说明**：`pip` 安装的 wheel 包含 Python 核心 CLI 与内置 Hub/MAR 模板；若需同时使用 Node.js 本地 Super-MCP（`tools/local_mcp_bridge/`）、浏览器桥接扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）或 Windows 第二桌面脚本（`extras/second-desktop/`），请直接下载完整源码包（`kit-1.1.1.zip`）或 `git clone` 仓库。
 
 ---
 

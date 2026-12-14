@@ -4,7 +4,7 @@
 
 **Unified Governance, Layered Rule Sync, and Cross-Platform Live-Window Collaboration for Multi-AI Workflows**
 
-[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)](VERSION)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Node.js](https://img.shields.io/badge/node.js-20%2B%20(optional)-339933.svg)](tools/local_mcp_bridge/README.md)
@@ -124,7 +124,7 @@ To install CLI entry points (`mack-init-hub`, `mack-init-rules`, `mack-mar`, `ma
 python -m pip install .
 ```
 
-> **Distribution Coverage**: The Python wheel installs the core Python CLIs and built-in Hub/MAR templates. To also use the Node.js local Super-MCP (`tools/local_mcp_bridge/`), browser extension (`extensions/web-ai-bridge/`), DSH Harbor plugin (`plugins/dsh-plugin-harbor/`), or Windows second-desktop scripts (`extras/second-desktop/`), clone this repository or download the full release archive (`kit-1.1.0.zip`).
+> **Distribution Coverage**: The Python wheel installs the core Python CLIs and built-in Hub/MAR templates. To also use the Node.js local Super-MCP (`tools/local_mcp_bridge/`), browser extension (`extensions/web-ai-bridge/`), DSH Harbor plugin (`plugins/dsh-plugin-harbor/`), or Windows second-desktop scripts (`extras/second-desktop/`), clone this repository or download the full release archive (`kit-1.1.1.zip`).
 
 Once initialized, hand `./my-hub/AI-BOOTSTRAP.md` to your primary AI assistant so it can inspect your existing setup read-only and propose a tailored plan before writing files.
 

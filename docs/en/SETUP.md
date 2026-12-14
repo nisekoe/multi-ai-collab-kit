@@ -56,7 +56,7 @@ python -m pip install .
 
 This exposes `mack-init-hub`, `mack-init-rules`, `mack-mar`, `mack-onboard`, `mack-send`, `mack-browser-bridge`, and `mack-browser-send`.
 
-> **Wheel vs. Full Archive**: The Python wheel installs core Python CLIs and built-in Hub/MAR templates. For the Node.js local Super-MCP (`tools/local_mcp_bridge/`), browser extension (`extensions/web-ai-bridge/`), DSH Harbor plugin (`plugins/dsh-plugin-harbor/`), or Windows second-desktop scripts (`extras/second-desktop/`), use `git clone` or the full release archive (`kit-1.1.0.zip`).
+> **Wheel vs. Full Archive**: The Python wheel installs core Python CLIs and built-in Hub/MAR templates. For the Node.js local Super-MCP (`tools/local_mcp_bridge/`), browser extension (`extensions/web-ai-bridge/`), DSH Harbor plugin (`plugins/dsh-plugin-harbor/`), or Windows second-desktop scripts (`extras/second-desktop/`), use `git clone` or the full release archive (`kit-1.1.1.zip`).
 
 ---
 

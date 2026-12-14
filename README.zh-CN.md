@@ -4,7 +4,7 @@
 
 **面向多平台 AI 工作流的统一治理、分层规则同步与跨窗口实时协作套件**
 
-[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)](VERSION)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Node.js](https://img.shields.io/badge/node.js-20%2B%20(可选)-339933.svg)](tools/local_mcp_bridge/README.md)
@@ -124,7 +124,7 @@ python tools/collab_send.py --list-platforms
 python -m pip install .
 ```
 
-> **两种分发成品说明**：`pip` 安装的 wheel 包含核心 Python CLI 与内置 Hub/MAR 模板；若需使用 Node.js 本地 Super-MCP（`tools/local_mcp_bridge/`）、浏览器扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）或 Windows 第二桌面脚本（`extras/second-desktop/`），请直接 `git clone` 或下载完整源码包（`kit-1.1.0.zip`）。
+> **两种分发成品说明**：`pip` 安装的 wheel 包含核心 Python CLI 与内置 Hub/MAR 模板；若需使用 Node.js 本地 Super-MCP（`tools/local_mcp_bridge/`）、浏览器扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）或 Windows 第二桌面脚本（`extras/second-desktop/`），请直接 `git clone` 或下载完整源码包（`kit-1.1.1.zip`）。
 
 初始化完成后，可将 `./my-hub/AI-BOOTSTRAP.md` 交给你的主力 AI 助手，让它先只读盘点本机环境，再给出定制搭建或存量迁移方案。
 
