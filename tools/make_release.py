@@ -41,7 +41,7 @@ FORBIDDEN_RUNTIME_NAMES = {
     "live_state.json",
     "auto_approve_audit.jsonl",
 }
-FORBIDDEN_RUNTIME_SUFFIXES = (".pid", ".pid.json", ".log")
+FORBIDDEN_RUNTIME_SUFFIXES = (".pid", ".pid.json", ".log", ".secrets.json", ".tokens.json")
 # A ZIP cannot contain a manifest with the SHA-256 of that same ZIP.
 MANIFEST_NAME = "kit-manifest.json"
 
@@ -62,6 +62,9 @@ def validate_release_files(files: list[Path]) -> None:
             continue
         if posix == "tools/local_mcp_bridge/config.json":
             bad.append(f"{posix}（实机 MCP 配置，仅允许打包 config.example.json）")
+            continue
+        if posix == "tools/local_mcp_bridge/cf_worker/wrangler.toml":
+            bad.append(f"{posix}（实机 Worker 配置，仅允许打包 wrangler.toml.example）")
     if bad:
         raise SystemExit("打包安全门禁拒收运行态/敏感文件：\n  - " + "\n  - ".join(bad))
 

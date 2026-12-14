@@ -120,7 +120,10 @@ class HubAndOnboardingTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx2:
             MR.validate_release_files([REPO / "tools" / "local_mcp_bridge" / "config.json"])
         self.assertIn("实机 MCP 配置", str(ctx2.exception))
-        for pid_json in ("fixture.pid.json", "UPPER.PID.JSON", "sub/service.Pid.Json", "session_id.txt", "sessions.json"):
+        with self.assertRaises(SystemExit) as ctx_wr:
+            MR.validate_release_files([REPO / "tools" / "local_mcp_bridge" / "cf_worker" / "wrangler.toml"])
+        self.assertIn("实机 Worker 配置", str(ctx_wr.exception))
+        for pid_json in ("fixture.pid.json", "UPPER.PID.JSON", "sub/service.Pid.Json", "session_id.txt", "sessions.json", "local_mcp_bridge.secrets.json", "local_mcp_bridge.tokens.json"):
             with self.assertRaises(SystemExit) as ctx3:
                 MR.validate_release_files([REPO / pid_json])
             self.assertIn("运行态文件", str(ctx3.exception))
