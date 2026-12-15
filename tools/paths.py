@@ -19,7 +19,23 @@ from pathlib import Path
 
 SENTINEL = ".archive-root.json"
 SUPPORTED_VERSIONS = {"0.4.0"}
-DEFAULT_ARCHIVE_ID = "user-multiagent-hub"  # 期望库 ID（env ARCHIVE_ID_EXPECTED 可覆盖；ID 不符停写）
+# 仅嵌入式安装带站点别名。独立工具包不访问上层工程或其配置。
+_MODULE_DIR = Path(__file__).resolve().parent
+EMBEDDED = _MODULE_DIR.name == "hostkit"
+TOOLS_DIR = _MODULE_DIR.parent if EMBEDDED else _MODULE_DIR
+SITE = json.loads((_MODULE_DIR / "_local_names.json").read_text(encoding="utf-8-sig")) if EMBEDDED else {}
+DEFAULT_ARCHIVE_ID = SITE.get("archive_id", "user-multiagent-hub")
+FEISHU_ROLE = SITE.get("feishu", "feishu_bot")
+
+
+def feishu_presets(registry: dict) -> list[str]:
+    """旧缓存允许只有站点字段，两份证据同时存在时必须一致。"""
+    key = FEISHU_ROLE + "_presets"
+    generic = registry.get("feishu_bot_presets")
+    local = registry.get(key)
+    if generic is not None and local is not None and set(generic) != set(local):
+        raise ValueError("飞书预设的两个缓存字段冲突，需刷新会话身份")
+    return list(generic if generic is not None else (local or []))
 
 
 class RootError(Exception):
@@ -38,6 +54,43 @@ def secrets_dir() -> Path:
         return Path(override).expanduser().absolute()
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     return Path(base) / "agent-archive" / "secrets"
+
+
+def __getattr__(name: str):
+    if name == "DEFAULT_DSH_RUNTIME_ROOT":
+        return runtime_root()
+    raise AttributeError(name)
+
+
+def _runtime_config(name: str) -> str:
+    if not EMBEDDED:
+        return ""
+    file = TOOLS_DIR.parent / "_local" / "machine_bindings.json"
+    if not file.is_file():
+        return ""
+    return (json.loads(file.read_text(encoding="utf-8-sig")).get("runtime") or {}).get(name, "")
+
+
+def runtime_root() -> Path:
+    root = os.environ.get("DSH_RUNTIME_ROOT") or _runtime_config("backup_root")
+    if not root:
+        raise RootError("缺少运行备份根，请设置 DSH_RUNTIME_ROOT 或 runtime.backup_root")
+    return Path(root).expanduser().absolute()
+
+
+def runtime_python() -> Path:
+    value = os.environ.get("DSH_PYTHON") or _runtime_config("python")
+    if not value and EMBEDDED:
+        pointer = TOOLS_DIR.parent / "mar" / "local" / "python.txt"
+        if pointer.is_file():
+            value = pointer.read_text(encoding="utf-8-sig").strip()
+    return Path(value or sys.executable).expanduser().absolute()
+
+
+def log_path(filename: str) -> Path:
+    if not filename or Path(filename).name != filename or filename in {".", ".."}:
+        raise RootError("日志名必须是单个文件名")
+    return resolve(f"_local/logs/{filename}", cwd=TOOLS_DIR, for_write=True)
 
 
 def _read_sentinel(root: Path) -> dict:
@@ -161,54 +214,57 @@ def resolve(rel: str, cli_root=None, cwd=None, for_write=False) -> Path:
     return target
 
 
-def _has_configured_root(cli_root=None, cwd=None, for_write: bool = False) -> bool:
-    if cli_root or os.environ.get("ARCHIVE_ROOT") or user_pointer().is_file():
-        return True
-    if not for_write and _find_up_sentinel(Path(cwd or os.getcwd())) is not None:
-        return True
-    return False
+def _unconfigured(cli_root, cwd, for_write) -> bool:
+    # 仅独立工具首次启动可以用用户目录。已绑定却失效时必须拒绝。
+    if EMBEDDED or cli_root or os.environ.get("ARCHIVE_ROOT") or user_pointer().is_file():
+        return False
+    return for_write or not _find_up_sentinel(Path(cwd or os.getcwd()))
+
+
+def _private_path(folder: str, rel: str) -> Path:
+    if not _is_relative_ns(rel):
+        raise RootError("只接受相对路径")
+    base = (Path.home() / ".multi-ai-collab-kit" / folder).resolve()
+    target = (base / rel).resolve()
+    if base not in target.parents and target != base:
+        raise RootError("路径超出用户工作区")
+    return target
 
 
 def state_path(rel: str, cli_root=None, cwd=None, for_write: bool = False) -> Path:
-    """解析运行态文件路径（_state/<rel>）。
-
-    若显式指定了 cli_root / ARCHIVE_ROOT、存在本机指针文件（含空指针），或读模式下当前目录向上存在哨兵，
-    则严格执行寻根与哨兵校验（失败即抛 RootError，绝不静默回退）；
-    仅在完全未配置任何工作根时回退到 ~/.multi-ai-collab-kit/_state/<rel>。
-    """
-    if _has_configured_root(cli_root, cwd=cwd, for_write=for_write):
-        return resolve(f"_state/{rel}", cli_root=cli_root, cwd=cwd, for_write=for_write)
-    try:
-        return resolve(f"_state/{rel}", cli_root=cli_root, cwd=cwd, for_write=for_write)
-    except RootError:
-        return Path.home() / ".multi-ai-collab-kit" / "_state" / rel.replace("/", os.sep)
+    if _unconfigured(cli_root, cwd, for_write):
+        return _private_path("_state", rel)
+    return resolve(f"_state/{rel}", cli_root=cli_root, cwd=cwd, for_write=for_write)
 
 
 def cache_path(rel: str, cli_root=None, cwd=None) -> Path:
-    """解析本机缓存文件路径（_local/cache/<rel>）；已配置工作根或存在哨兵时严格校验，未初始化时回退到 ~/.multi-ai-collab-kit/cache/<rel>。"""
-    if _has_configured_root(cli_root, cwd=cwd, for_write=False):
-        return resolve(f"_local/cache/{rel}", cli_root=cli_root, cwd=cwd, for_write=False)
-    try:
-        return resolve(f"_local/cache/{rel}", cli_root=cli_root, cwd=cwd, for_write=False)
-    except RootError:
-        return Path.home() / ".multi-ai-collab-kit" / "cache" / rel.replace("/", os.sep)
+    if _unconfigured(cli_root, cwd, False):
+        return _private_path("cache", rel)
+    return resolve(f"_local/cache/{rel}", cli_root=cli_root, cwd=cwd, for_write=False)
 
 
 def codex_registry_path(cli_root=None, cwd=None, for_write: bool = True) -> Path:
-    """解析 Codex 会话登记册路径：优先 _state/codex_sessions.json，兼容旧版 _state/window_registry/GPT桌面端会话登记.json 与 _state/GPT桌面端会话登记.json。"""
+    """本机 Host 的会话登记册。"""
     primary = state_path("codex_sessions.json", cli_root=cli_root, cwd=cwd, for_write=for_write)
-    if primary.exists():
+    if EMBEDDED or primary.exists():
         return primary
-    for legacy_rel in ("window_registry/GPT桌面端会话登记.json", "GPT桌面端会话登记.json"):
-        legacy = state_path(legacy_rel, cli_root=cli_root, cwd=cwd, for_write=for_write)
+    for name in ("window_registry/GPT桌面端会话登记.json", "GPT桌面端会话登记.json"):
+        legacy = state_path(name, cli_root=cli_root, cwd=cwd, for_write=for_write)
         if legacy.exists():
             return legacy
     return primary
 
 
 def card_port(default: int = 8790) -> int:
-    """解析选窗卡片服务端口：环境变量 CARD_PORT ＞ _state/通道.json 的 card_port ＞ 默认 8790。"""
-    env_val = (os.environ.get("CARD_PORT") or "").strip()
+    """解析选窗卡片服务端口：CARD_PORT ＞ 通用环境变量 ＞ 本机绑定 ＞ 通道文件 ＞ 默认值。"""
+    env_val = (os.environ.get("CARD_PORT") or os.environ.get("HUB_VAR_SERVICES_CARD_UI_PORT") or "").strip()
+    if not env_val and EMBEDDED:
+        bindings = TOOLS_DIR.parent / "_local" / "machine_bindings.json"
+        if bindings.is_file():
+            services = json.loads(bindings.read_text(encoding="utf-8-sig")).get("services", {})
+            port = (services.get("card_ui") or {}).get("port")
+            if port is not None:
+                env_val = str(port)
     if env_val:
         try:
             port = int(env_val)

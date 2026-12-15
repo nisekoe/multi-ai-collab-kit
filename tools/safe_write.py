@@ -337,11 +337,69 @@ def inspect(path: str) -> list[str]:
 
 # --------------------------------------------------------------------------- 落盘
 
-def _backup(path: str) -> str:
+_MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+_EMBEDDED = os.path.basename(_MODULE_DIR) == "hostkit"
+HUB_ROOT = os.path.dirname(os.path.dirname(_MODULE_DIR) if _EMBEDDED else _MODULE_DIR)
+BAK_ROOT = os.path.join(HUB_ROOT, "_local", "bak")
+
+
+def _backup_rel(path: str) -> str:
+    r"""把目标路径映射到集中备份目录下的相对路径（库外文件进 _external\\<盘符>\\…）。"""
+    ap = os.path.abspath(path)
+    hub = os.path.abspath(HUB_ROOT)
+    try:
+        rel = os.path.relpath(ap, hub)
+    except ValueError:  # Windows 跨盘符 relpath 会直接抛 ValueError
+        rel = None
+    if rel is not None and rel != ".." and not rel.startswith(".." + os.sep):
+        return rel
+    drive, rest = os.path.splitdrive(ap)
+    drive = drive.strip(":\\/").replace("\\", "_").replace("/", "_") or "root"
+    return os.path.join("_external", drive, rest.lstrip("\\/"))
+
+
+def backup_path(path: str, suffix: str = "") -> str:
+    """给将被改写的文件算一个集中备份路径（活目录不再产生 .bak）。"""
+    if any(ch in suffix for ch in ("/", chr(92), ":")):
+        raise SafeWriteError(2, "备份后缀不能包含路径")
+    rel = _backup_rel(path)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    bak = "%s.bak-%s" % (path, stamp)
+    name = os.path.basename(rel) + ".bak-" + stamp + (suffix or "")
+    return os.path.join(BAK_ROOT, os.path.dirname(rel), name)
+
+
+def prune_backups(bak_path: str, keep: int = 10) -> None:
+    """同一文件只保留最近 keep 份备份；只删形如 <原名>.bak-* 的文件。"""
+    d = os.path.dirname(bak_path)
+    base = os.path.basename(bak_path).split(".bak-")[0] + ".bak-"
+    try:
+        names = sorted(n for n in os.listdir(d)
+                       if n.startswith(base) and os.path.isfile(os.path.join(d, n)))
+    except OSError:
+        return
+    for n in (names[:-keep] if keep > 0 else names):
+        try:
+            os.remove(os.path.join(d, n))
+        except OSError:
+            pass
+
+
+def backup_file(path: str, suffix: str = "") -> str:
+    """公开入口：给将被改写的文件做一份集中备份（调用方自己决定后续怎么写）。"""
+    bak = backup_path(path, suffix)
+    os.makedirs(os.path.dirname(bak), exist_ok=True)
     shutil.copy2(path, bak)
+    prune_backups(bak)
     return bak
+
+
+def _backup(path: str) -> str:
+    if _EMBEDDED:
+        return backup_file(path)
+    # 独立工具保留原有的就地备份约定。
+    backup = path + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+    shutil.copy2(path, backup)
+    return backup
 
 
 def append_text(path: str, text: str, *, allow_crlf: bool = False,
@@ -546,7 +604,7 @@ def main(argv=None) -> int:
         for w in plan["warnings"]:
             print("    提示：", w)
         if plan.get("backup"):
-            print("    备份：", os.path.basename(plan["backup"]))
+            print("    备份：", plan["backup"])
         if plan.get("verified"):
             print("    自读比对：一致（字节数 + sha1）")
         return 0

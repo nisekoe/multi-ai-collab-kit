@@ -17,7 +17,7 @@ r"""会话身份判定：一条会话属于哪一面（飞书助手面 / 桌面�
     2. 读 profile 里注册过的预设（内置 standard/minimal/ptc/cordis、flash 两张卡、
        以及 legacy-preset-map.json 的别名），知道"哪些是已知的桌面预设"；
     3. 扫会话目录，按首行 + 预设切换事件判 role，带证据；
-    4. 增量缓存到 工作台/_tmp_/会话身份.json（可重建，不是正本）。
+    4. 增量缓存到 _local/cache/会话身份.json（可重建，不是正本）。
 
 它不做什么
     不管"会话是不是活着"——live 只有宿主插件看得见，这里不猜。
@@ -39,7 +39,6 @@ try:
 except Exception:  # noqa: BLE001
     pass
 
-ROLE_FEISHU_BOT = "feishu_bot"      # 飞书助手面（飞书那个门）
 ROLE_DESKTOP = "desktop"        # 桌面/工程面（可能是桌面助手）
 ROLE_DELEGATED = "delegated"    # 子代理 / 委派会话，永不作投递目标
 ROLE_UNKNOWN = "unknown"        # 证据不足，不投递
@@ -70,9 +69,14 @@ def dsh_home() -> str:
     return os.path.join(os.path.expanduser("~"), ".dsh")
 
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 import paths
-PROJECT = os.environ.get("PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROLE_FEISHU_BOT = paths.FEISHU_ROLE
+if paths.SITE:
+    globals()["ROLE_" + ROLE_FEISHU_BOT.upper()] = ROLE_FEISHU_BOT
+PROJECT = os.environ.get("PROJECT_ROOT", str(paths.TOOLS_DIR.parent))
 # 缓存位置可由 DSH_IDENTITY_CACHE 覆盖——离线测试要指到临时目录，
 # 否则合成数据会污染真实缓存（说明 §6：测试不向实际用户会话注入）。
 CACHE_PATH = os.environ.get("DSH_IDENTITY_CACHE") or str(paths.cache_path("会话身份.json"))
@@ -115,11 +119,9 @@ def load_registry() -> dict:
             if isinstance(v, str) and v:
                 feishu_bot.add(v)
         evidence["feishu_bot_presets"] = os.path.join(IM_DIR, "workspaces.json")
-    # 她的 preset 源码目录在 workspace 里，名字就是 feishu_bot
-    if os.path.isdir(os.path.join(PROJECT, "..", "deepseek-harness")):
-        pass
+        evidence[ROLE_FEISHU_BOT + "_presets"] = evidence["feishu_bot_presets"]
     if not feishu_bot:
-        feishu_bot.add("feishu_bot")
+        feishu_bot.add(ROLE_FEISHU_BOT)
 
     # 2) 桌面：内置 roster + flash 两张卡 + 别名表
     desk = set(BUILTIN_PRESETS)
@@ -156,6 +158,7 @@ def load_registry() -> dict:
     desk -= feishu_bot
     return {
         "feishu_bot_presets": sorted(feishu_bot),
+        ROLE_FEISHU_BOT + "_presets": sorted(feishu_bot),
         "desktop_presets": sorted(desk),
         "legacy_feishu_prefix": os.environ.get("FEISHU_LEGACY_SESSION_PREFIX", "dfc:"),
         "evidence": evidence,
@@ -165,7 +168,7 @@ def load_registry() -> dict:
 # ---------------------------------------------------------------- 读会话文件
 
 def _decompress(path: str) -> bytes:
-    import zstandard  # 只有 astrbot 那个解释器带它
+    import zstandard
 
     data = open(path, "rb").read()
     d = zstandard.ZstdDecompressor()
@@ -235,7 +238,7 @@ def classify(header: dict, presets: list[dict], registry: dict) -> dict:
             seen.append(v)
     effective = presets[-1].get("agentPreset") if presets else creation
 
-    feishu_bot = set(registry.get("feishu_bot_presets") or [])
+    feishu_bot = set(paths.feishu_presets(registry))
     desk = set(registry.get("desktop_presets") or [])
     legacy_prefix = str(registry.get("legacy_feishu_prefix") or os.environ.get("FEISHU_LEGACY_SESSION_PREFIX", "dfc:"))
     ev: list[str] = []
@@ -293,7 +296,7 @@ def classify_segment(header: dict, preset: str | None, registry: dict) -> str:
     if legacy_prefix and sid.startswith(legacy_prefix):
         return ROLE_FEISHU_BOT
     if isinstance(preset, str) and preset:
-        if preset in set(registry.get("feishu_bot_presets") or []):
+        if preset in set(paths.feishu_presets(registry)):
             return ROLE_FEISHU_BOT
         if preset in set(registry.get("desktop_presets") or []):
             return ROLE_DESKTOP
@@ -306,7 +309,15 @@ def load_cache() -> dict:
     c = _read_json(CACHE_PATH)
     if not isinstance(c, dict) or c.get("version") != CACHE_VERSION:
         return {"version": CACHE_VERSION, "sessions": {}}
-    c.setdefault("sessions", {})
+    sessions = c.setdefault("sessions", {})
+    registry = c.get("registry")
+    if isinstance(registry, dict):
+        aliases = paths.feishu_presets(registry)
+        registry["feishu_bot_presets"] = registry[ROLE_FEISHU_BOT + "_presets"] = aliases
+    if ROLE_FEISHU_BOT != "feishu_bot":
+        for row in sessions.values():
+            if isinstance(row, dict) and row.get("role") == "feishu_bot":
+                row["role"] = ROLE_FEISHU_BOT
     return c
 
 
@@ -390,7 +401,8 @@ def refresh(force: bool = False) -> dict:
 def _registry_id(registry: dict) -> str:
     import hashlib
 
-    raw = json.dumps([registry.get("feishu_bot_presets"), registry.get("desktop_presets")],
+    raw = json.dumps([ROLE_FEISHU_BOT, paths.feishu_presets(registry),
+                      registry.get("legacy_feishu_prefix"), registry.get("desktop_presets")],
                      ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
@@ -400,7 +412,6 @@ def _now() -> str:
 
 
 def _write_cache(cache: dict) -> None:
-    sys.path.insert(0, os.path.join(PROJECT, "tools"))
     try:
         from safe_write import write_text
     except Exception:  # noqa: BLE001
@@ -429,7 +440,7 @@ def candidates(cwd_keyword: str, role: str, cache: dict | None = None) -> list[d
     cache = cache or load_cache()
     out = []
     for row in (cache.get("sessions") or {}).values():
-        if row.get("role") != role:
+        if row.get("role") != (ROLE_FEISHU_BOT if role == "feishu_bot" else role):
             continue
         if cwd_keyword and cwd_keyword.lower() not in str(row.get("cwd") or "").lower():
             continue
@@ -448,7 +459,7 @@ def main(argv=None) -> int:
     ap.add_argument("--who", help="查某条会话的身份")
     ap.add_argument("--candidates", help="按 cwd 关键词列合格目标")
     ap.add_argument("--role", default=ROLE_DESKTOP,
-                    choices=[ROLE_FEISHU_BOT, ROLE_DESKTOP, ROLE_DELEGATED, ROLE_UNKNOWN])
+                    choices=sorted({ROLE_FEISHU_BOT, "feishu_bot", ROLE_DESKTOP, ROLE_DELEGATED, ROLE_UNKNOWN}))
     ap.add_argument("--json", action="store_true", help="机器可读")
     args = ap.parse_args(argv)
 

@@ -48,9 +48,11 @@ try:
 except Exception:  # noqa: BLE001
     pass
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 import paths
-PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROJECT = str(paths.TOOLS_DIR.parent)
 
 CHANNEL = os.environ.get("DSH_CHANNEL_FILE") or str(paths.state_path("通道.json", for_write=False))
 
@@ -63,7 +65,17 @@ ORIGIN_TTL_MINUTES = 30
 def _fill_tokens(cfg: dict) -> dict:
     """口令库外：正本只留 token_secret 指针，现读 secrets_dir 合并（不缓存）。"""
     sec = paths.secrets_dir()
-    for name, defkey in (("feishu_bot", "harbor_feishu"), ("desktop_bot", "harbor_desktop")):
+    # 兼容桌面与飞书共用同一通道的安装，凭据仍只由原通道的指针读取。
+    site = paths.SITE.get("desktop")
+    shared = site and isinstance(cfg.get(site), dict) and not cfg.get("desktop_bot")
+    if shared:
+        cfg["desktop_bot"] = cfg[site]
+        if not cfg.get("feishu_bot"):
+            cfg["feishu_bot"] = cfg[site]
+    targets = [("desktop_bot", "harbor_" + (site if shared else "desktop"))]
+    if cfg.get("feishu_bot") is not cfg.get("desktop_bot") or not shared:
+        targets.append(("feishu_bot", "harbor_feishu"))
+    for name, defkey in targets:
         s = cfg.get(name) or {}
         if not s.get("token"):
             p = sec / ((s.get("token_secret") or defkey) + ".txt")
@@ -80,10 +92,14 @@ def _fill_tokens(cfg: dict) -> dict:
             if p.is_file():
                 val["token"] = p.read_text(encoding="utf-8").strip()
     m = cfg.get("desktop_bot") or {}
-    if not m.get("feishu_reply_token"):
-        p = sec / ((m.get("feishu_reply_token_secret") or "harbor_feishu_reply") + ".txt")
+    role = paths.FEISHU_ROLE if shared else "feishu"
+    field = role + "_reply_token"
+    if not m.get(field):
+        p = sec / ((m.get(field + "_secret") or "harbor_" + role + "_reply") + ".txt")
         if p.is_file():
-            m["feishu_reply_token"] = p.read_text(encoding="utf-8").strip()
+            m[field] = p.read_text(encoding="utf-8").strip()
+    if m.get(field):
+        m.setdefault("feishu_reply_token", m[field])
     return cfg
 
 
@@ -212,7 +228,6 @@ def post_json_soft(url: str, token: str, payload: dict, timeout: float = 20.0):
 
 def refresh_identity(force: bool = False) -> dict:
     """刷新身份缓存（增量）。投递前必须调一次——插件按缓存年龄判过期。"""
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import session_identity  # noqa: E402
 
     return session_identity.refresh(force=force)
@@ -220,7 +235,6 @@ def refresh_identity(force: bool = False) -> dict:
 
 def identity_role(session_id: str) -> str:
     """**缓存观察**：只说明缓存那一刻它像谁，不等于现在还能投（投递请用 verify_target）。"""
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import session_identity  # noqa: E402
 
     row = session_identity.lookup(session_id)
@@ -492,7 +506,7 @@ def resolve_desktop_session(side: dict | None = None, explicit: str = "") -> dic
                 "sessionId": bound["sessionId"],
                 "verify_error": got.get("error"),
                 "needs_confirm": True,
-                "candidates": live_cands,
+                "candidates": _enrich_candidates(live_cands),
                 "seen": fresh.get("seen") or [],
                 "detail": "通道.json 登记的 bound_session 已不可用：%s（%s）；"
                           "剔除归档后新活候选需人确认（唯一且 cwd 相符才自动切换）"
@@ -520,11 +534,13 @@ def _feishu_bots() -> tuple[dict, str]:
         refresh_identity()
     except Exception:  # noqa: BLE001
         pass
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import session_identity  # noqa: E402
 
     reg = (session_identity.load_cache().get("registry") or {})
-    feishu_bot = set(reg.get("feishu_bot_presets") or [])
+    try:
+        feishu_bot = set(paths.feishu_presets(reg))
+    except ValueError as exc:
+        return {}, str(exc)
     if not feishu_bot:
         return {}, "身份缓存里没有飞书助手预设名单（registry 缺失），无法确定哪些 bot 是飞书助手"
     scope = {}
@@ -605,7 +621,7 @@ def resolve_feishu_session() -> dict:
                 "detail": "飞书助手 bot 里有 %d 个不同的私聊会话绑定" % len(uniq)}
     origin = recent_inbound(my_session_id())
     if origin:
-        got = verify_target(origin["from"], "feishu_bot")
+        got = verify_target(origin["from"], paths.FEISHU_ROLE)
         if got.get("ok"):
             got["basis"] = ["inbound_origin@" + str(origin.get("at") or "?")] + (got.get("basis") or [])
             got["origin"] = origin
@@ -620,15 +636,15 @@ def resolve_feishu_session() -> dict:
                     "origin": origin}
 
     sid = found[0]["sessionId"]
-    got = verify_target(sid, "feishu_bot")
+    got = verify_target(sid, paths.FEISHU_ROLE)
     if not got.get("ok"):
         got.update({"bot": found[0], "problems": problems, "ignored": ignored,
                     "detail": "bot state 绑定的会话没通过复验：" + str(got.get("detail") or "")})
         return got
-    return {"ok": True, "sessionId": sid, "role": "feishu_bot",
+    return {"ok": True, "sessionId": sid, "role": paths.FEISHU_ROLE,
             "source": got.get("source"), "evidence": got.get("evidence"),
             "cache_built_at": got.get("cache_built_at"),
-            "basis": ["bot_state_p2p", "identity=feishu_bot", "verify_target"],
+            "basis": ["bot_state_p2p", "identity=" + paths.FEISHU_ROLE, "verify_target"],
             "bot": found[0], "problems": problems, "ignored": ignored}
 
 
@@ -657,13 +673,21 @@ def archived_session_ids() -> set:
     # 已归档会话清单（2026-11-23：绝不往已归档对话投）。
     # 读 dsh_home()/storages/workspace.json 的 global.archivedSessionIds。
     # 测试可用 DSH_HOME 指到合成目录（合成 workspace.json），不污染真实清单。
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import session_identity  # noqa: E402
     data = _read_json(os.path.join(session_identity.dsh_home(), "storages", "workspace.json")) or {}
     a = ((data.get("global") or {}).get("archivedSessionIds")) or []
     if isinstance(a, dict):
         a = list(a.keys())
     return {str(x) for x in a if x}
+
+
+# 旧调用名仅在带站点映射的本机安装中提供；公开包不带站点映射。
+if paths.SITE:
+    globals()[paths.SITE["desktop"]] = desktop_bot
+    globals()[paths.SITE["feishu_short"]] = feishu_bot
+    globals()["resolve_" + paths.SITE["desktop"] + "_session"] = resolve_desktop_session
+    globals()["resolve_" + paths.FEISHU_ROLE + "_session"] = resolve_feishu_session
+    globals()["_" + paths.FEISHU_ROLE + "_bots"] = _feishu_bots
 
 
 def describe(*, live: bool = False) -> int:
@@ -699,7 +723,7 @@ def describe(*, live: bool = False) -> int:
               % (r.get("error"), ("｜" + str(r.get("detail"))) if r.get("detail") else ""))
         if r.get("candidates"):
             for c in r["candidates"]:
-                print("      候选 %s（创建 %s）" % (c.get("sessionId"), c.get("createdAt")))
+                print("      候选 %s %s（创建 %s）" % (c.get("title") or "", c.get("sessionId"), c.get("createdAt")))
         ok = False
     q = resolve_feishu_session()
     if q.get("ok"):

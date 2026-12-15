@@ -57,6 +57,13 @@ _DEFAULTS = {
     "desktop_bot": str(paths.state_path("desktop_receipt.json", for_write=True)),
 }
 _ENV = {"feishu_bot": "FEISHU_REACH_RECEIPT", "desktop_bot": "DESKTOP_REACH_RECEIPT"}
+_ALIASES = {}
+for _side in ("desktop", "feishu"):
+    if _side in paths.SITE:
+        _alias = paths.SITE[_side]
+        _ALIASES[_side + "_bot"] = _alias
+        _DEFAULTS[_alias] = str(paths.state_path(paths.SITE[_side + "_receipt"], for_write=True))
+        _ENV[_alias] = paths.SITE[_side + "_receipt_env"]
 
 # 发送阶段：HTTP 码直接给出的原因
 BY_HTTP = {
@@ -98,7 +105,8 @@ def receipt_path(which: str = "feishu_bot", path=None) -> Path:
         return Path(path)
     if which not in _DEFAULTS:
         raise ValueError("which 只能是 %s" % "／".join(sorted(_DEFAULTS)))
-    return Path(os.environ.get(_ENV[which], _DEFAULTS[which]))
+    alias = _ALIASES.get(which, which)
+    return Path(os.environ.get(_ENV[which]) or os.environ.get(_ENV[alias]) or _DEFAULTS[alias])
 
 
 def classify(http, resp=None):
@@ -152,7 +160,7 @@ def evidence_gaps(entry: dict) -> list[str]:
     return gaps
 
 
-def load(path=None, which="feishu_bot"): 
+def load(path=None, which="feishu_bot"):
     p = receipt_path(which, path)
     if not p.exists():
         return {}
