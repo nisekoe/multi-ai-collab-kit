@@ -4,7 +4,8 @@
 
 **マルチ AI ワークフローのための統一ガバナンス・階層ルール同期・クロスプラットフォーム連携ツールキット**
 
-[![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](VERSION)
+[![Status](https://img.shields.io/badge/状態-アーカイブ済-lightgrey.svg)](#プロジェクト状態アーカイブ済)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Node.js](https://img.shields.io/badge/node.js-20%2B%20(任意)-339933.svg)](tools/local_mcp_bridge/README.md)
@@ -13,6 +14,14 @@
 [English](README.md) | [简体中文](README.zh-CN.md) | **日本語**
 
 </div>
+
+---
+
+## プロジェクト状態（アーカイブ済）
+
+> **本リポジトリは `v1.2.0`（2026-12-16）をもって正式にアーカイブし、今後の機能更新・保守は終了します。**
+>
+> 階層ルール同期（MAR）、`ORIGIN` 信頼境界、ローカル選択カード、クラウド Web AI 向けブラウザブリッジ ＆ Super-MCP までを一から組み上げた経験は非常に貴重なものでした。現在では **CodexHost** の導入と主力モデルの絞り込み（Antigravity / Web 版 Gemini / CodexHost 上の GPT）により、独自の多プラットフォーム連携層を維持し続ける必要性が薄れたため、現行の CodexHost 構成（`host-only` ルート ＆ カードサービス v6）へ合わせた最終脱敏版 `v1.2.0` をもって封存します。コードとドキュメントは MIT ライセンスのもと引き続き参照・フォーク可能です。
 
 ---
 
@@ -52,7 +61,7 @@ flowchart TB
 
     Gate --> DSH["DSH デスクトップ（Harbor プラグイン）"]
     Gate --> AG["Antigravity（ローカル LS 直接接続）"]
-    Gate --> Codex["Codex デスクトップ（キュー配送 / 直接接続）"]
+    Gate --> Codex["CodexHost（ローカル RPC：auto / steer / queue）"]
     Gate --> WebAI["Web 版 Gemini（ブラウザブリッジ + ローカル Super-MCP）"]
 ```
 
@@ -81,7 +90,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **DSH デスクトップ** | `plugins/dsh-plugin-harbor/` + `tools/reach_dsh.py` | 実機検証済 | セッション識別・選択カード・新規ウィンドウ作成に対応 |
 | **Antigravity** | `tools/antigravity_direct.py` + `tools/antigravity_adapter.py` | 実機検証済 | Python 標準ライブラリのみでローカル LS へ直接接続 |
-| **Codex デスクトップ** | `tools/send_codex.py` + `tools/codex_direct.py` + `tools/reach_gpt.py` | 実機検証済 | 既定 `queue` 配送＋デスクトップ復帰、ドラフトフォールバック対応 |
+| **CodexHost (Codex)** | `tools/channel.py` + `tools/host_transport.py` + `tools/host_create.py` + `tools/host_members.py` + `tools/send_codex.py` | 実機検証済 | ローカル `host-only` RPC（`auto` 同ターン補話/新規、`queue`、単一メッセージ ID 照合、非主セッション除外） |
 | **Web 版 Gemini** | `extensions/web-ai-bridge/` + `tools/local_mcp_bridge/` | 実機検証済 | ブラウザキュー＋ローカル Super-MCP（ツール承認は手動維持） |
 | **Cursor / Claude Code / ChatGPT** | 標準導入ガイド＋非同期ブリッジ | 拡張可能 | 専用アダプタ未内蔵（ガイド参照） |
 
@@ -111,7 +120,7 @@ CLI コマンド（`mack-init-hub`、`mack-mar`、`mack-onboard`、`mack-send` �
 python -m pip install .
 ```
 
-> **配布形式の違い**：`pip` で入る wheel には Python CLI と内蔵テンプレートが含まれます。Node.js ローカル Super-MCP・ブラウザ拡張・DSH プラグイン・Windows セカンドデスクトップ用スクリプトも利用する場合は、`git clone` またはフルソースアーカイブ（`kit-1.1.1.zip`）をご利用ください。
+> **配布形式の違い**：`pip` で入る wheel には Python CLI と内蔵テンプレートが含まれます。Node.js ローカル Super-MCP・ブラウザ拡張・DSH プラグイン・Windows セカンドデスクトップ用スクリプトも利用する場合は、`git clone` またはフルソースアーカイブ（`kit-1.2.0.zip`）をご利用ください。
 
 ---
 

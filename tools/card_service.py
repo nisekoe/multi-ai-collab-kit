@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""系统级选窗卡片服务 v4（常驻、右下角分组小卡）。
+"""系统级选窗卡片服务 v6（常驻、右下角分组小卡）。
 
 结构：主标题 → 若干「分组」→ 每组一个浅底大框，框里是若干卡片条（整条可点）。
 分组是自创卡片才有的自由度（原来只能全堆一块）；只有一组也照常显示。
@@ -23,6 +23,7 @@ import os
 import queue
 import re
 import secrets
+import socket
 import tempfile
 import threading
 import time
@@ -30,7 +31,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import codex_draft
 import dsh_draft
 
 CARD_DIR = Path(os.environ.get("CARD_DIR")
@@ -38,8 +38,7 @@ CARD_DIR = Path(os.environ.get("CARD_DIR")
 IS_WINDOWS = os.name == "nt"
 HOST = "127.0.0.1"  # 卡片服务没有鉴权，固定只听本机；端口可用 CARD_PORT 改
 DEFAULT_PORT = 8790
-_inbox: "queue.Queue[tuple[dict, str]]" = queue.Queue()
-_draft_prompts: dict[str, str] = {}
+_inbox: "queue.Queue[dict]" = queue.Queue()
 _CARD_LOCK = threading.Lock()
 _QID_RE = re.compile(r"^c[A-Za-z0-9_-]{3,48}$")
 _TK_READY = False
@@ -134,14 +133,39 @@ def _flat(groups: list[dict]) -> list[dict]:
     return [o for g in groups for o in g["options"]]
 
 
-def _answer_on_desktop(rec: dict, idx: int, draft_prompt: str) -> None:
+def _new_shortcuts(groups: list[dict]) -> list[tuple[int, str]]:
+    """单选卡的固定入口与正文共用原始下标。多题卡必须逐题提交。"""
+    if len({g.get("q") or "" for g in groups}) != 1:
+        return []
+    entries = []
+    idx = 0
+    for group in groups:
+        for option in group["options"]:
+            if _is_new_window_option(option):
+                name = option.get("project") or group.get("title") or ""
+                label = option.get("label") or "新建窗口"
+                cwd = option.get("cwd") or option.get("workspace_uri") or ""
+                entries.append((idx, " · ".join(str(v) for v in (name, label, cwd) if v)))
+            idx += 1
+    return entries
+
+
+def _visible_rows(indexed):
+    if len(indexed) <= MAX_PER_GROUP:
+        return indexed
+    actions = [item for item in indexed if _is_new_window_option(item[1])]
+    rest = [item for item in indexed if not _is_new_window_option(item[1])]
+    return rest[:max(1, MAX_PER_GROUP - len(actions))] + actions
+
+
+def _answer_on_desktop(rec: dict, idx: int) -> None:
     current = _read(rec["id"])
     if rec.get("status") != "pending" or not current or current.get("status") != "pending":
         return
     rec.update(status="answered", choice=idx, answered=time.strftime("%Y-%m-%d %H:%M:%S"))
     option = rec["flat"][idx]
     if option.get("action") == "new_window":
-        app_kind = str(option.get("app") or "codex").strip().lower()
+        app_kind = str(option.get("app") or "").strip().lower()
         if app_kind == "dsh":
             try:
                 res = dsh_draft.request_new_session_from_channel(
@@ -157,13 +181,6 @@ def _answer_on_desktop(rec: dict, idx: int, draft_prompt: str) -> None:
                     rec["created_session_id"] = str(res["sessionId"])
                 else:
                     rec["desktop_draft_requested"] = bool(res.get("opened"))
-        elif app_kind == "codex" and draft_prompt:
-            try:
-                codex_draft.request_draft(str(option.get("cwd") or ""), draft_prompt)
-            except (OSError, ValueError):
-                rec["desktop_draft_requested"] = False
-            else:
-                rec["desktop_draft_requested"] = True
     _write(rec)
 
 
@@ -286,7 +303,8 @@ def _desktop_info() -> dict:
     tk_alive = bool(_TK_READY and _TK_HEARTBEAT > 0 and hb_age <= _TK_HEARTBEAT_MAX_AGE)
     return {
         "service": "card_service",
-        "version": 5,
+        "version": 6,
+        "codex_route": "host-only",
         "ok": bool(desktop_ok and tk_alive),
         "pid": pid,
         "session_id": session_id,
@@ -311,6 +329,17 @@ def _pending() -> list[dict]:
         if d.get("status") == "pending":
             out.append(d)
     return sorted(out, key=lambda d: d.get("created", ""))
+
+
+class CardHTTPServer(ThreadingHTTPServer):
+    """同一端口只能有一个接收者，避免开机时不同进程各自接单。"""
+    allow_reuse_address = False
+    allow_reuse_port = False
+
+    def server_bind(self):
+        if IS_WINDOWS:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -346,6 +375,15 @@ class Handler(BaseHTTPRequestHandler):
                 title_esc = _html.escape(str(it.get("title") or ""))
                 asker_esc = _html.escape(str(it.get("asker") or ""))
                 html_parts = [f'<div class="c"><b>{title_esc}</b><div class="m">{asker_esc}</div>']
+                shortcuts = _new_shortcuts(groups)
+                if shortcuts:
+                    html_parts.append(
+                        f'<select style="position:sticky;top:0;max-width:100%;padding:8px" '
+                        f'onchange="if(this.value)ans(\'{qid_esc}\',Number(this.value))">'
+                        '<option value="">＋ 新建窗口</option>')
+                    for i, label in shortcuts:
+                        html_parts.append(f'<option value="{i}">{_html.escape(label)}</option>')
+                    html_parts.append("</select>")
                 idx = 0
                 for g in groups:
                     g_title = _html.escape(str(g.get("title") or ""))
@@ -381,9 +419,6 @@ class Handler(BaseHTTPRequestHandler):
                     "tk_ready": health.get("tk_ready"),
                     "tk_error": health.get("tk_error") or "",
                 }, ensure_ascii=False).encode())
-            draft_prompt = data.get("codex_draft_prompt", "")
-            if not isinstance(draft_prompt, str) or (draft_prompt and not codex_draft.prompt_fits(draft_prompt)):
-                return self._send(400, b'{"error":"invalid desktop draft"}')
             qid = "c" + secrets.token_hex(12)
             groups = _norm(data)
             rec = {"id": qid, "title": data.get("title") or "选哪一个？",
@@ -392,9 +427,7 @@ class Handler(BaseHTTPRequestHandler):
                    "asker": data.get("asker") or "", "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                    "status": "pending", "choice": None}
             _write(rec)
-            if draft_prompt:
-                _draft_prompts[qid] = draft_prompt
-            _inbox.put((rec, draft_prompt))
+            _inbox.put(rec)
             return self._send(200, json.dumps({"id": qid}, ensure_ascii=False).encode())
         if self.path.startswith("/api/answer"):
             qid = str(data.get("id") or "")
@@ -403,7 +436,6 @@ class Handler(BaseHTTPRequestHandler):
             rec = _read(qid)
             if not rec:
                 return self._send(404, b'{"error":"missing"}')
-            draft_prompt = _draft_prompts.pop(qid, "")
             if "choices" in data:
                 rec.update(status="answered", answered=time.strftime("%Y-%m-%d %H:%M:%S"), choices=data.get("choices"))
                 _write(rec)
@@ -411,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
             choice = data.get("choice")
             flat = rec.get("flat") or []
             if type(choice) is int and 0 <= choice < len(flat):
-                _answer_on_desktop(rec, choice, draft_prompt)
+                _answer_on_desktop(rec, choice)
             else:
                 rec.update(status="answered", answered=time.strftime("%Y-%m-%d %H:%M:%S"), choice=choice)
                 _write(rec)
@@ -420,7 +452,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(port: int) -> None:
-    ThreadingHTTPServer((HOST, port), Handler).serve_forever()
+    CardHTTPServer((HOST, port), Handler).serve_forever()
 
 
 def popups() -> int:
@@ -443,11 +475,11 @@ def popups() -> int:
     stack: list[tk.Toplevel] = []
     live: dict[str, tk.Toplevel] = {}
 
-    def answer(rec: dict, idx: int, win: tk.Toplevel, draft_prompt: str):
-        _answer_on_desktop(rec, idx, draft_prompt)
+    def answer(rec: dict, idx: int, win: tk.Toplevel):
+        _answer_on_desktop(rec, idx)
         _fade_close(win, stack)
 
-    def build(rec: dict, draft_prompt: str):
+    def build(rec: dict):
         win = tk.Toplevel(root)
         win.withdraw()
         win.overrideredirect(True)
@@ -513,16 +545,7 @@ def popups() -> int:
 
             raw_opts = g.get("options") or []
             indexed = [(flat_idx + i, o) for i, o in enumerate(raw_opts)]
-            if len(indexed) > MAX_PER_GROUP:
-                tail_actions = [item for item in indexed if _is_new_window_option(item[1])]
-                non_new = [item for item in indexed if not _is_new_window_option(item[1])]
-                if tail_actions:
-                    keep_n = max(1, MAX_PER_GROUP - len(tail_actions))
-                    visible = non_new[:keep_n] + tail_actions
-                else:
-                    visible = indexed[:MAX_PER_GROUP]
-            else:
-                visible = indexed
+            visible = _visible_rows(indexed)
             flat_idx += len(raw_opts)
 
             real_total = sum(1 for _, o in indexed if not _is_action_option(o))
@@ -582,7 +605,7 @@ def popups() -> int:
                 if multi:
                     canvas.tag_bind(tag, "<Button-1>", lambda e, qq=q, i=k: pick(qq, i))
                 else:
-                    canvas.tag_bind(tag, "<Button-1>", lambda e, r=rec, i=k, w=win: answer(r, i, w, draft_prompt))
+                    canvas.tag_bind(tag, "<Button-1>", lambda e, r=rec, i=k, w=win: answer(r, i, w))
                 canvas.tag_bind(tag, "<Enter>", lambda e, iid=rid: (canvas.config(cursor="hand2"), canvas.itemconfig(iid, outline="#748FFC", width=2)))
                 canvas.tag_bind(tag, "<Leave>", lambda e, qq=q, i=k, iid=rid, ro=row_outline: (canvas.config(cursor=""),
                                 canvas.itemconfig(iid, **({"fill": ROW_HOVER, "outline": "#5C7CFA", "width": 2} if sel.get(qq) == i else {"fill": ROW, "outline": ro, "width": 1}))))
@@ -634,8 +657,27 @@ def popups() -> int:
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         total_h = int(y)
         max_h = max(320, int(sh * 0.78))
-        w, h = W, min(total_h, max_h)
-        canvas.config(width=w, height=h)
+        # 长卡片保留固定按钮。多项目须明确选择，禁止默认投第一个项目。
+        bar_h = 0
+        shortcuts = _new_shortcuts(raw_groups)
+        if total_h > max_h and shortcuts:
+            style = dict(bg="#E6FCF5", fg="#0B7285", font=f_group, relief="flat",
+                         cursor="hand2", padx=12, pady=8, wraplength=W - 40)
+            if len(shortcuts) == 1:
+                idx, label = shortcuts[0]
+                bar = tk.Button(win, text="＋ 新建窗口 · " + label[:50],
+                                command=lambda i=idx: answer(rec, i, win), **style)
+            else:
+                style.pop("wraplength")
+                bar = tk.Menubutton(win, text="＋ 新建窗口  ▾  选择项目", **style)
+                menu = tk.Menu(bar, tearoff=False, font=f_desc)
+                for idx, label in shortcuts:
+                    menu.add_command(label=label, command=lambda i=idx: answer(rec, i, win))
+                bar.configure(menu=menu)
+            bar.pack(before=canvas, side="top", fill="x")
+            bar_h = bar.winfo_reqheight()
+        w, h = W, min(total_h + bar_h, max_h)
+        canvas.config(width=w, height=h - bar_h)
         if total_h > max_h:
             canvas.config(scrollregion=(0, 0, w, total_h))
             win.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
@@ -667,7 +709,7 @@ def popups() -> int:
         _TK_HEARTBEAT = time.monotonic()
         try:
             while True:
-                build(*_inbox.get_nowait())
+                build(_inbox.get_nowait())
         except queue.Empty:
             pass
         except Exception:
@@ -730,7 +772,7 @@ def main() -> int:
         ap.error("--port 或 CARD_PORT 必须在 1–65535 之间")
     CARD_DIR.mkdir(parents=True, exist_ok=True)
     try:
-        server = ThreadingHTTPServer((HOST, a.port), Handler)
+        server = CardHTTPServer((HOST, a.port), Handler)
     except OSError as exc:
         print(f"卡片服务绑定 {HOST}:{a.port} 失败，立即退出：{exc}", file=sys.stderr, flush=True)
         return 1

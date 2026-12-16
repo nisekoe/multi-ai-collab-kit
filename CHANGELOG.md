@@ -1,5 +1,18 @@
 # 变更记录
 
+## 1.2.0（2026-12-16 · 最终封存版）
+
+> **项目正式封存声明**：本版本为 `multi-ai-collab-kit` 对照现行 CodexHost 协作结构完成的最后一次脱敏更新；发布后仓库进入只读封存状态，不再继续迭代。
+
+- **A. Codex 全面切换至 CodexHost 本地通道（`host-only` 主路）**：
+  - 新增脱敏模块 `tools/channel.py`（支持 `CODEX_HOST_ROOT` / `CODEX_HOST_VERSION` / `CODEX_HOST_DATA` 环境变量配置与本机服务进程/回环端口/64 位 Bearer Token 校验，惰性导入 `psutil` 保持核心零依赖）、`tools/host_members.py`（过滤 subagent、临时线程、附属子线程、CodexHost 委派子会话与群聊席位）、`tools/host_create.py`（`thread/start` → `thread/name/set` → `thread/read` 回读核验新建普通本地会话）与 `tools/host_transport.py`（`auto` 忙时 `turn/steer` / 闲时 `turn/start`、`steer`、`queue` 三模式、单消息号 SQLite 幂等账本与 `evidence()` 深度核查）。
+  - 同步升级 `tools/send_codex.py`、`tools/codex_picker_adapter.py`、`tools/picker.py`、`tools/collab_send.py` 与 `tools/local_mcp_bridge/tools.mjs`：全面对齐 CodexHost `auto`/`steer`/`queue`、目标互斥强校验、`--check --message-id` 深度回查、回信默认收口（需继续往返时显式传 `--request-reply`）及 `codexhost/workspace/read` 项目归属；`tools/reach_gpt.py` 精简为纯会话登记与只读查询工具（`--list` / `--sync` / `--check` / `--tail` / `--note`）；历史直投/草稿模块 `codex_direct.py` / `codex_draft.py` 保留作归档参考。
+- **B. 系统级选窗卡片服务 v6 与安全加固**：
+  - `tools/card_service.py` 升级至 **v6**（`/api/health` 返回 `version=6` 与 `codex_route="host-only"`），Windows 下启用 `SO_EXCLUSIVEADDRUSE` 防止同端口多进程争抢；长卡片顶部新增固定「＋ 新建窗口」快捷栏/项目下拉菜单（桌面弹窗与网页兜底页同步支持），`_visible_rows` 确保新建按钮始终可见不被截断；`tools/service_ensure.py` 同步校验 v6 + `host-only`。
+  - `tools/msg_envelope.py` 加强回信卡地址字符集校验与异机 Codex 地址拦截，`tools/receipt_tri.py` 改用 `safe_write.append_text` 安全追加历史。
+- **C. 模板、文档与封存收口**：
+  - 同步更新 `templates/hub_mar/packs/投递包.md`、`templates/hub_mar/packs/收工包.md`、`docs/codex-delivery.md`、`docs/card-service.md` 及中/英/日三语 `README` 封存说明，补齐 CodexHost 与卡片 v6 离线单元测试，并通过全量测试与正文隐私扫描门禁。
+
 ## 1.1.1（2026-12-14）
 
 - **A. 全量审计稳定性加固（Super-MCP / 跨窗投递 / 浏览器扩展 / MAR 脚本）**：

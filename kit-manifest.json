@@ -1,16 +1,16 @@
 {
   "kit": "multi-ai-collab-kit",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "channel": "stable",
-  "releasedAt": "2026-12-14",
+  "releasedAt": "2026-12-16",
   "minDsh": "0.4.0",
   "assets": [
     {
-      "name": "kit-1.1.1.zip",
-      "sha256": "caec8bff721085c1d389bc9efd4bb17d05b71f37aeee78bc4d849b68407d2e76",
-      "size": 695071
+      "name": "kit-1.2.0.zip",
+      "sha256": "ce044b4acf0abbf3f73c7c5ecfcec5ca2de5242ca94c145366a7d0227607ae78",
+      "size": 683985
     }
   ],
   "plugins": [],
-  "notes": "v1.1.1: audit hardening across Super-MCP/delivery/browser extension/MAR, release content privacy scan gate, closeout tri-state, and EN/ZH/JA mature docs"
+  "notes": "v1.2.0 (Final Archived Release): CodexHost host-only transport & member filtering, Card Service v6, updated MAR packs, and EN/ZH/JA archive notices"
 }

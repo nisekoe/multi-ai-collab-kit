@@ -1085,7 +1085,7 @@ export const TOOLS = [
         title: { type: "string", description: "简短中文标题" },
         body: { type: "string", description: "完整消息正文（建议给出已落盘的审校单/笔记路径）" },
         tier: { type: "string", enum: ["速答", "判断", "详解"], description: "R09 档位标签（默认 判断）" },
-        mode: { type: "string", enum: ["steer", "queue"], description: "投递模式（默认 steer，插入式）" },
+        mode: { type: "string", enum: ["auto", "steer", "queue"], description: "投递模式（dsh 默认 steer；codex 默认 auto，也支持 steer / queue）" },
         cwd: { type: "string", description: "target=codex 或 create_new=true 时指定工作目录（默认 <HUB_ROOT>）" },
         project: { type: "string", description: "可选：按目标项目/工作区名或 ID 精准定位（支持 codex / antigravity / dsh；配 create_new=true 直接归属该项目新建，解决共享目录串项目问题）" },
         target_window: { type: "string", description: "可选：人类当轮点名的目标会话 ID / 窗口标识；传入即跳过弹卡片直投" },
@@ -1560,7 +1560,9 @@ export async function executeTool(tool, args = {}, cfg) {
       }
       const title = String(args.title || "阶段汇报").trim().slice(0, 80);
       const tier = ["速答", "判断", "详解"].includes(args.tier) ? args.tier : "判断";
-      const mode = args.mode === "queue" ? "queue" : "steer";
+      const mode = ["auto", "steer", "queue"].includes(args.mode)
+        ? args.mode
+        : (targetCheck.platform === "codex" ? "auto" : "steer");
       const dryRun = Boolean(args.dry_run);
       const rawBody = String(args.body || "").trim();
       if (!rawBody) return { ok: false, error: "empty_body", message: "body 不能为空" };

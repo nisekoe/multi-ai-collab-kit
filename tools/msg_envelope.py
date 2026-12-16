@@ -125,20 +125,26 @@ def reply_card(from_addr: str, *, to_addr: str = "", sender_title: str = "",
         parts.append(f"发件窗：{clean_title}")
     parts.append(f"回程：{safe_from}")
 
-    if dst_leg in ("cloud", "web_ai", "gemini"):
+    cloud = (
+        dst_leg in ("cloud", "web_ai", "web-ai", "gemini", "browser")
+        or dst.get("hostId", "").lower() == "cloud"
+    )
+    # 只把可作为独立参数的地址写进回信卡，不把异机线程号转换为本机地址。
+    if not re.fullmatch(r"[\w.-]+", sid) or not re.fullmatch(r"[\w.-]+", src["hostId"]):
+        return ""
+    if leg == "codex" and src["hostId"] != "local":
+        return ""
+    if cloud:
         target_map = {"codex": "codex", "harbor": "dsh", "dsh": "dsh", "antigravity": "antigravity"}
         t_name = target_map.get(leg, leg)
-        if t_name == "codex":
-            parts.append(f'工具：collab_send(target="codex", target_window="{sid}", mode="queue")')
-        else:
-            parts.append(f'工具：collab_send(target="{t_name}", target_window="{sid}")')
+        parts.append(f'工具：collab_send(target="{t_name}", target_window="{sid}", title="<标题>", body="<回信正文>")')
         parts.append("防错：若用户当轮改指新窗名，以用户点名为准，禁回旧窗")
     elif leg == "codex":
         parts.append(
-            f"命令：bin\\mar.ps1 run --agent <agent> send_codex --reply-to {safe_from} --mode queue --file <reply_file>"
+            f"命令：bin\\mar.ps1 run --agent <agent> send_codex -- --reply-to {safe_from} --mode auto --peer-agent <agent> --file <reply_file>"
         )
         parts.append("防错：回信走 --reply-to（勿裸用 --thread）；若用户改指新窗以点名为准")
-    elif leg == "harbor":
+    elif leg in ("harbor", "dsh"):
         parts.append(
             f"命令：bin\\mar.ps1 run --agent <agent> reach_dsh -- --no-ask --session-id {sid} --mode steer --file <reply_file>"
         )

@@ -243,6 +243,8 @@ def check(name: str, timeout: float = 2.0) -> tuple[bool, str]:
                     return False, f"wrong_service_or_missing_fields({err or 'non_dict'})"
                 if data.get("service") != name:
                     return False, f"wrong_service_or_missing_fields(service={data.get('service')!r})"
+                if name == "card_service" and (data.get("version") != 6 or data.get("codex_route") != "host-only"):
+                    return False, "wrong_service_or_missing_fields(需要卡片服务 v6 / host-only)"
                 if data.get("desktop_ok") is not True:
                     return False, (
                         f"non_interactive_desktop_instance(pid={data.get('pid')},"

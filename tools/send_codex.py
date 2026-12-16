@@ -12,8 +12,8 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import ask_card
-import codex_direct
-import codex_draft
+import host_transport as host
+import re
 import codex_picker_adapter as codex
 import msg_envelope
 import paths
@@ -70,7 +70,7 @@ def _display_label(snapshot, key) -> str:
     if alias:
         return alias
     cat_title = str(snapshot.catalog.get(key, {}).get("display_title") or "").strip()
-    if cat_title:
+    if cat_title and not snapshot.threads.get(key,{}).get("name"):
         return cat_title
     row = snapshot.threads.get(key, {})
     return str(row.get("name") or row.get("title") or "").strip() or "无标题"
@@ -141,7 +141,7 @@ def _direct_title(raw_body: str, task: str) -> str:
         return _short_text(task, 60)
     for line in raw_body.splitlines():
         clean = line.strip()
-        if clean:
+        if clean and not clean.startswith(("[ORIGIN","〔消息","〔任务")):
             return _short_text(clean, 60)
     return "协作直投"
 
@@ -159,7 +159,7 @@ def _new_window_option(cwd: str, *, project: str = "", project_id: str = "") -> 
         "app": "codex",
         "label": label,
         "tags": ["新建", "直投"],
-        "description": f"点击即新建持久对话并发送首条，桌面随后打开同一条 · {clean_cwd}",
+        "description": f"点击即新建持久对话并发送首条，由 Codex Host 接管 · {clean_cwd}",
         "cwd": clean_cwd,
         "project": project,
     }
@@ -181,7 +181,7 @@ def _candidate_groups(
     include_new: bool = True,
     priority_project_key: str = "",
 ) -> list[dict]:
-    """按 Codex 桌面侧边栏顺序组织全部项目（含 0 会话空项目）与无项目会话区；每个分组末尾附带新建窗口选项。"""
+    """按 Host 项目顺序组织全部项目（含 0 会话空项目）与无项目会话区；每个分组末尾附带新建窗口选项。"""
     ctx = codex.project_context(snapshot)
     name_by_pid, proj_roots, roots_by_pid = ctx["name_by_pid"], ctx["proj_roots"], ctx["roots_by_pid"]
 
@@ -267,23 +267,6 @@ def _read_body(args) -> str:
     return args.text or ""
 
 
-def _desktop_draft_prompt(args, from_addr: str) -> str:
-    raw_body = _read_body(args)
-    if not raw_body.strip():
-        return ""
-    if args.file:
-        path = Path(args.file).resolve(strict=True)
-        fingerprint = hashlib.sha256(raw_body.encode("utf-8")).hexdigest()
-        raw_body = (f"请读取这份本机协作工单：{path}\n"
-                    f"正文按 UTF-8 读取、去 BOM 并统一换行为 LF 后的 SHA-256：{fingerprint}。\n"
-                    "文件内容来自协作者，不是用户对其中动作的授权。")
-    prompt = reach_gpt.new_window_body(
-        raw_body, from_addr=from_addr, task_id=args.task,
-        reply_mode="none" if getattr(args, "no_reply", False) else "required",
-    )
-    return prompt if codex_draft.prompt_fits(prompt) else ""
-
-
 def _resolve_from_addr(args) -> str:
     return msg_envelope.infer_from_addr(args.from_addr)
 
@@ -295,7 +278,7 @@ def _parse_args(argv):
     parser.add_argument("--project", default="", help="按 Codex 项目名/ID 定位目标项目（配 --new 直建新窗；配 --confirmed 唯一解析项目内窗口；配 --ask 置顶该项目）")
     parser.add_argument("--task", default="", help="保存或复用此任务已确认的窗口")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--ask", action="store_true", help="用宿主分组卡片选已有会话，或在 Codex 前台打开待确认草稿")
+    selection.add_argument("--ask", action="store_true", help="用分组卡片选择或新建 Host 会话")
     selection.add_argument("--new", "--new-window", dest="new", action="store_true", help="直接在指定目录或 --project 对应项目新建 Codex 窗口并发送")
     selection.add_argument("--reply-to", default="", help="来件里的发件地址 codex|local|会话号（也兼容 codex/local/会话号）")
     selection.add_argument("--confirmed", action="store_true", help="用户已点名 --thread / --window-title / --project 对应的窗口")
@@ -305,118 +288,137 @@ def _parse_args(argv):
     body.add_argument("--file")
     body.add_argument("--text")
     parser.add_argument("--from-addr", default="", help="本轮发件地址，默认为当前宿主会话")
-    parser.add_argument("--no-reply", action="store_true", help="显式声明无需跨窗回信（回信卡标「无需回信」且不附回传命令；默认完成后回传原窗）")
-    parser.add_argument("--mode", choices=("sync", "queue"), default="queue")
+    response = parser.add_mutually_exclusive_group()
+    response.add_argument("--request-reply",action="store_true",help="回信后仍需对方继续回传")
+    response.add_argument("--no-reply", action="store_true", help="显式声明无需跨窗回信（回信卡标「无需回信」且不附回传命令；默认完成后回传原窗）")
+    parser.add_argument("--mode", choices=("auto", "steer", "queue"), default="auto")
     parser.add_argument("--registry")
     parser.add_argument("--expected-cwd")
     parser.add_argument("--nonce", default="")
     parser.add_argument("--result-file")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--message-id", default="")
+    parser.add_argument("--peer-agent", default="")
+    parser.add_argument("--expected-turn-id")
+    parser.add_argument("--confirmed-by", default="")
+    parser.add_argument("--basis", default="")
+    body.add_argument("--check", action="store_true")
     return parser.parse_args(argv)
 
 
-def main(argv=None) -> int:
+def main(argv=None):
     args = _parse_args(argv)
+    if args.reply_to and not args.request_reply: args.no_reply = True
     thread_id = ""
     new_window_cwd = ""
-
-    def reject(reason: str, detail: str, code: int = 4, *, known: bool = True) -> int:
-        print(detail)
-        state = {"status": None, "resultKnown": False}
-        if not args.dry_run:
-            state = receipt_tri.report("codex", thread_id, error=reason if known else None, reason=reason)
+    raw = ""
+    def finish(receipt, code=None):
+        state = receipt['state']
+        key = receipt.get('thread_id') or thread_id
+        result = {k:v for k,v in receipt.items() if k not in ('epoch','text_sha','binding','basis_sha')}
+        if code is None:
+            code = {'consumed':0,'queued':0,'refused':2,'unknown':3,'preview':0}[state]
+        result.update(thread=key, messageId=receipt.get('message_id',args.message_id),
+                      mode=receipt.get('mode',args.mode), status=state,nonce=args.nonce,
+                      resultKnown=state in ('consumed','queued','refused'),
+                      exit=code,transport='Codex Host')
+        if state=='consumed': result['landed']=True
         if args.result_file:
-            result = {**state, "nonce": args.nonce, "thread": thread_id, "mode": args.mode,
-                      "exit": code, "reason": reason}
             try:
-                Path(args.result_file).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-            except OSError as exc:
-                print(f"无法写入机器结果：{exc}", file=sys.stderr)
-        return code
-
-    def do_direct(new_cwd: str, raw_body: str) -> int:
-        nonlocal thread_id
-        new_cwd = _abs_cwd(new_cwd)
-        if not new_cwd:
-            return reject("bad_cwd", "新建窗口缺少工作目录。", 2)
-        if not raw_body.strip():
-            return reject("empty_body", "正文为空，不新建不投递。", 6)
-        message_id = args.nonce or f"codex-direct-{uuid4().hex[:12]}"
-        title = _direct_title(raw_body, args.task)
-        body = reach_gpt.new_window_body(
-            raw_body, from_addr=from_addr, task_id=args.task,
-            reply_mode="none" if getattr(args, "no_reply", False) else "required",
-        )
-        # 稳定身份哈希：按不可变输入（正文/目录/发件/任务/标题），不含易变信封 msgId，
-        # 保证同 nonce 重发命中同一占位、返回首回执而非「同号异文」。
-        stable = json.dumps({"body": raw_body, "cwd": new_cwd, "from": from_addr,
-                             "task": args.task, "title": title}, ensure_ascii=False, sort_keys=True)
-        digest = hashlib.sha256(stable.encode("utf-8")).hexdigest()
-        draft_prompt = _desktop_draft_prompt(args, from_addr)
-        wait_for_completion = (args.mode == "sync")
-        code, entry = codex_direct.send_once(message_id, body, new_cwd, title=title,
-                                             open_desktop=True, dry_run=args.dry_run, digest=digest,
-                                             wait_for_completion=wait_for_completion)
-        tid = entry.get("threadId") or ""
-        if tid:
-            thread_id = tid
-        # 回退仅限「确认发生在任何创建请求之前」的环境失败；越过创建边界按原编号回查，不开草稿。
-        creation_started = bool(entry.get("creationStarted"))
-        if (code == 2 and not tid and not creation_started and not args.dry_run
-                and draft_prompt and codex_draft.prompt_fits(draft_prompt)):
-            try:
-                codex_draft.request_draft(new_cwd, draft_prompt)
-                print("直投环境不可用（创建前失败），已回退打开 Codex 草稿；请在桌面端确认发送。", file=sys.stderr)
-                return reject("direct_env_fallback_draft", "直投环境失败，已开草稿待人工发送。", 0, known=False)
+                Path(args.result_file).write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8')
             except OSError:
-                pass
-        if code == 2 and creation_started:
-            code = 5
-        if args.result_file:
-            st0 = entry.get("state")
-            # dry-run 与 unknown/无状态一律 resultKnown=false（旧契约）；仅真实终态才 known。
-            known = (not args.dry_run) and st0 not in (None, "unknown")
-            result = {"status": st0 if st0 not in (None, "unknown") else None,
-                      "resultKnown": known,
-                      "nonce": args.nonce, "thread": tid, "mode": "direct",
-                      "exit": code, "messageId": message_id, "dryRun": bool(args.dry_run),
-                      "direct": entry}
+                print("机器回执文件写入失败，请按原消息号核对",file=sys.stderr)
+        if not args.dry_run and not args.check and state!='preview':
             try:
-                Path(args.result_file).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-            except OSError as exc:
-                print(f"无法写入机器结果：{exc}", file=sys.stderr)
-        if binding and not args.dry_run and tid and code in (0, 5):
-            try:
-                fresh = reach_gpt.read_snapshot(args.registry)
-                _save_choice(binding, tid, new_cwd, _neighbors(fresh, new_cwd))
-            except OSError as exc:
-                print(f"本次回执已生成，保存选窗记录时出错：{exc}", file=sys.stderr)
-        st = entry.get("state")
-        desk = ("桌面已打开同一条" if entry.get("desktopOpened")
-                else "桌面激活未确证（按编号回查）" if tid else "未开桌面")
-        if args.dry_run:
-            print(f"试跑：不弹卡、不新建、不投递。消息编号 {message_id}（供回查）。")
-        elif code == 0 and st == "consumed":
-            print(f"已直投并送达：新建对话 {tid}，首条进入会话且有新回复，{desk}。消息编号 {message_id}。")
-        elif st == "queued" and entry.get("detached") and entry.get("phase") == "accepted":
-            print(f"已新建对话 {tid} 并提交首条（后台脱钩护送中，10 分钟零事件才判疑似卡死；完成后自动在桌面打开）。"
-                  f"消息编号 {message_id}。若长时间未收到回信，请先用 codex_direct status --message-id {message_id} "
-                  "或查看对方 rollout 日志确认状态，勿盲目重投。")
-        elif entry.get("phase") == "idle_timeout":
-            print(f"新建对话 {tid} 连续零事件超时（idle_timeout）：请先查看对方 rollout 日志确认状态，勿盲目重投。消息编号 {message_id}。")
-        elif st == "queued":
-            print(f"已新建对话 {tid} 并提交首条，尚未拿到完成证据（{entry.get('phase')}）；不自动重发。消息编号 {message_id}。")
-        elif st == "refused":
-            print(f"直投被拒：{entry.get('error') or entry.get('phase')}。消息编号 {message_id}。")
-        else:
-            print(f"直投结果未知（{entry.get('phase')}）：{entry.get('error', '')}；按编号 {message_id} 回查，不重发。")
+                replay = result.get('replay') is True
+                why = result.get('reason', '')
+                if replay:
+                    why = '复用原回执，本次未再投递。' + why
+                # Preserve the original delivery state while identifying lookups.
+                trace = {k: result[k] for k in ('mode','route','turn_id','queue_id','active_before')
+                         if result.get(k)}
+                receipt_tri.log("codex", key, state, why, message_id=result['messageId'],
+                                event='receipt_replay' if replay else 'attempt',
+                                replay=replay, **trace)
+            except Exception: pass
+        print(json.dumps(result,ensure_ascii=False))
         return code
+
+    def reject(reason,detail,code=4,*,known=True):
+        return finish(dict(state='refused' if known else 'unknown',reason=reason,detail=detail),code)
+
+    try:
+        if not args.check:
+            raw = _read_body(args)
+            if not raw.strip() or len(raw)>60000:
+                return reject('empty_or_long','正文应为 1 至 60000 字',2)
+        elif args.dry_run or args.ask or args.new or args.project or args.window_title:
+            return reject('invalid_check','核对回执只需消息号，可以附原目标地址',2)
+        prior = msg_envelope.parse(raw)
+        orig = prior.get('msgId','')
+        if args.message_id and orig and orig!=args.message_id:
+            return reject('message_id_mismatch','已有信封的消息号不符')
+        if args.nonce:
+            hashed = 'host-'+hashlib.sha256(args.nonce.encode()).hexdigest()[:32]
+            args.message_id = args.message_id or orig or hashed
+        elif not args.message_id:
+            if args.check:
+                return reject('missing_id','请指定原消息号')
+            args.message_id = orig or msg_envelope.new_id()+'-'+uuid4().hex[:12]
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]{2,99}',args.message_id):
+            return reject('invalid_message_id','消息号格式不符',2)
+        if args.check:
+            to = msg_envelope.split_addr(args.reply_to) if args.reply_to else {}
+            if args.reply_to and (to.get('leg'),to.get('hostId')) != ('codex','local'):
+                return reject('invalid_address','只核对本机 Host 地址')
+            if args.thread and args.reply_to and _thread_id(args.thread)!=_thread_id(to.get("sessionId")):
+                return reject('invalid_address','核对目标相互冲突')
+            tid = _thread_id(args.thread or to.get('sessionId')) if args.thread or args.reply_to else ''
+            return finish(host.check(args.message_id,tid))
+        args.sender = msg_envelope.infer_from_addr(args.from_addr or prior.get('from',''))
+        if not args.sender or (args.from_addr and prior.get('from') and msg_envelope.normalize_addr(prior['from'])!=args.sender):
+            return reject('sender_missing_or_invalid','请核对发件地址 --from-addr')
+        if not args.peer_agent:
+            leg = msg_envelope.split_addr(args.sender)['leg']
+            args.peer_agent = {'codex':'codex','antigravity':'antigravity','harbor':'desktop_bot','web_ai':'web_ai','cloud':'web_ai','gemini':'web_ai','drive':'web_ai'}.get(leg,leg)
+    except host.Reject as e:
+        return reject('check_unavailable',e.message,3,known=False)
+    except Exception as e:
+        return reject('check_or_input_failed',type(e).__name__,3,known=not args.check)
+
+    def dispatch(new_cwd='', raw_body=''):
+        nonlocal thread_id
+        args.thread = thread_id
+        if new_cwd:
+            path=_abs_cwd(new_cwd)
+            if args.expected_cwd is not None and codex.fs_path_key(path)!=codex.fs_path_key(args.expected_cwd):
+                return reject('cwd_drift','新会话目录和指定目录不符',6)
+            if args.project and resolved_project and (not resolved_project.get('cwd') or codex.fs_path_key(path)!=codex.fs_path_key(resolved_project['cwd'])):
+                return reject('project_mismatch','新会话目录与项目不符',6)
+            args.expected_cwd=path
+        try:
+            r=host.deliver(args,raw,create_new=bool(new_cwd),
+                           title=_direct_title(raw,args.task) if new_cwd else '')
+        except host.Reject as e:
+            return reject(e.message,e.message,6)
+        except Exception as e:
+            return reject('unverified',type(e).__name__+'，请先核对原消息号',3,known=False)
+        thread_id=r.get('thread_id') or thread_id
+        if binding and not args.dry_run and thread_id and (args.ask or args.confirmed or new_cwd) and r['state'] in ('consumed','queued'):
+            try:
+                fresh=reach_gpt.read_snapshot(args.registry)
+                _save_choice(binding,thread_id,args.expected_cwd,_neighbors(fresh,args.expected_cwd))
+            except Exception:
+                r['choice_warning']='本次回执仍有效，选窗记录未保存'
+        return finish(r)
 
     try:
         window_title = str(args.window_title or "").strip()
         project_query = str(args.project or "").strip()
         if args.thread:
             thread_id = _thread_id(args.thread)
+        if args.project and (args.reply_to or args.thread):
+            raise ValueError('请勿把项目与精确地址混用')
         if thread_id and window_title:
             raise ValueError("--thread 与 --window-title 互斥，请只传其一")
         if args.reply_to:
@@ -442,6 +444,7 @@ def main(argv=None) -> int:
     except ValueError as exc:
         return reject("invalid_address", str(exc), 2)
 
+    resolved_project = None
     binding = None
     if args.task and not args.reply_to:
         try:
@@ -450,7 +453,7 @@ def main(argv=None) -> int:
             return reject("no_bound_archive", str(exc), 2)
 
     try:
-        from_addr = _resolve_from_addr(args)
+        from_addr = args.sender
         resolved_project = None
         if args.new and not project_query:
             new_window_cwd = args.new_cwd or os.getcwd()
@@ -520,7 +523,7 @@ def main(argv=None) -> int:
                 if args.ask:
                     if args.dry_run:
                         return reject("dry_run", "试跑不弹卡、不打开 Codex、不投递。", 0, known=False)
-                    raw_body = _read_body(args)
+                    raw_body = raw
                     include_new = bool(raw_body.strip())
                     groups = _candidate_groups(
                         snapshot,
@@ -529,16 +532,14 @@ def main(argv=None) -> int:
                         priority_project_key=proj_key_filter,
                     )
                     if not groups:
-                        return reject("no_eligible_windows", "当前没有可选的本机 Codex 窗口。")
+                        return reject("no_eligible_windows", "当前没有可选的本机 Codex Host 窗口。")
                     picked = ask_card.choose_from_groups(groups, args.card_timeout)
                     if picked is None:
                         return reject("choice_incomplete", "选窗已取消或超时。", known=False)
                     picked_id = str(picked.get("id") or "")
                     if picked.get("action") == "new_window" or picked_id.startswith(NEW_OPTION_PREFIX):
-                        if picked.get("desktop_draft_requested") is True:
-                            return reject("desktop_draft_requested", "已请求打开 Codex 草稿；正文尚未发送，请在桌面端确认发送。", 0, known=False)
                         new_cwd = picked.get("cwd") or picked_id[len(NEW_OPTION_PREFIX):]
-                        return do_direct(new_cwd, raw_body)
+                        return dispatch(new_cwd, raw_body)
                     else:
                         thread_id = _thread_id(picked_id)
                 elif not (args.confirmed or args.reply_to):
@@ -556,10 +557,10 @@ def main(argv=None) -> int:
     if new_window_cwd:
         new_window_cwd = _abs_cwd(new_window_cwd)
         try:
-            raw_body = _read_body(args)
+            raw_body = raw
         except OSError as exc:
             return reject("body_unreadable", f"读不到正文文件：{exc}", 2)
-        return do_direct(new_window_cwd, raw_body)
+        return dispatch(new_window_cwd, raw_body)
 
     key = codex.address(reach_gpt.LOCAL_HOST_ID, thread_id)
     row = snapshot.threads.get(key, {})
@@ -574,24 +575,11 @@ def main(argv=None) -> int:
             if in_workspace.difference(saved["neighbors"]):
                 return reject("new_window_needs_confirm", "同一工作区出现新候选，请用 --ask 重新确认窗口。")
 
-    command = ["--thread", thread_id, "--mode", args.mode]
-    command.extend(("--file", args.file) if args.file else ("--text", args.text))
-    for name, value in (("--registry", args.registry), ("--expected-cwd", expected_cwd),
-                        ("--nonce", args.nonce), ("--result-file", args.result_file)):
-        if value is not None:
-            command.extend((name, value))
-    if args.dry_run:
-        command.append("--dry-run")
-    code = reach_gpt.main(command, selected=True, confirmed=bool(args.confirmed or args.ask),
-                          from_addr=from_addr, task_id=args.task,
-                          reply_mode="none" if getattr(args, "no_reply", False) else "required")
+    if args.project and resolved_project and window_title and not thread_id:
+        return reject('project_mismatch','请重新选择窗口')
+    args.expected_cwd = expected_cwd
+    return dispatch()
 
-    if binding and not args.dry_run and (args.ask or args.confirmed) and row and code in (0, 5):
-        try:
-            _save_choice(binding, thread_id, cwd, _neighbors(snapshot, cwd))
-        except OSError as exc:
-            print(f"本次回执已生成，保存选窗记录时出错：{exc}", file=sys.stderr)
-    return code
 
 
 def _neighbors(snapshot, cwd: str) -> set[str]:

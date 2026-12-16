@@ -74,6 +74,25 @@ class TestCodexGlobalStateFilterAndProjectDispatch(unittest.TestCase):
         }))
         stack.enter_context(mock.patch.object(reach_gpt, "CODEX_HOME", str(self.home)))
         stack.enter_context(mock.patch.object(reach_gpt, "REG", str(root / "absent-reg.json")))
+        stack.enter_context(mock.patch("host_members.read_exclusions", return_value={}))
+        fake_workspace = {
+            "projects": [
+                {"id": "lp-ok", "name": "桌面包proj-beta", "rootPaths": [str(self.shared_hub)]},
+                {"id": "lp-comfy", "name": "design-studio", "rootPaths": [str(self.comfy)]},
+                {"id": "lp-empty", "name": "创意工坊", "rootPaths": [str(self.ai_empty)]},
+                {"id": "lp-hub", "name": "hub", "rootPaths": [str(self.shared_hub)]},
+            ],
+            "pinnedProjects": ["lp-ok", "lp-comfy", "lp-empty", "lp-hub"],
+            "assignments": {
+                T_OK: "lp-ok",
+                T_HUB: "lp-hub",
+                T_MAIN: "lp-comfy",
+            },
+            "projectless": [T_FREE],
+        }
+        fake_host = mock.MagicMock()
+        fake_host.rpc.return_value = fake_workspace
+        stack.enter_context(mock.patch("channel.Host", return_value=fake_host))
 
         # state_5.sqlite
         self.state_db = self.home / "state_5.sqlite"
@@ -172,26 +191,33 @@ class TestCodexGlobalStateFilterAndProjectDispatch(unittest.TestCase):
         # 1. --new --project 创意工坊 -> 直接定位 ai_empty 目录直投，不弹卡
         captured = {}
 
-        def fake_direct(message_id, body, cwd, **kwargs):
-            captured["cwd"] = cwd
-            return 0, {"state": "consumed", "phase": "verified", "threadId": T_OK, "desktopOpened": True}
+        def fake_deliver(a, text, *, create_new=False, title=""):
+            captured["cwd"] = a.expected_cwd
+            captured["thread"] = a.thread
+            captured["create_new"] = create_new
+            return {"state": "consumed", "thread_id": T_OK, "message_id": a.message_id, "mode": a.mode, "reason": "ok"}
 
         buf = io.StringIO()
-        with mock.patch.object(send_codex.codex_direct, "send_once", side_effect=fake_direct), \
+        with mock.patch.object(send_codex.host, "deliver", side_effect=fake_deliver), \
                 mock.patch.object(ask_card, "choose_from_groups") as m_card, \
                 contextlib.redirect_stdout(buf):
             code = send_codex.main(["--new", "--project", "创意工坊", "--text", "按项目直建测试", "--from-addr", "harbor|local|s1"])
         self.assertEqual(code, 0, buf.getvalue())
         m_card.assert_not_called()
+        self.assertTrue(captured["create_new"])
         self.assertEqual(Path(captured["cwd"]).resolve(), self.ai_empty.resolve())
 
         # 2. --project proj-beta --confirmed -> 唯一会话 T_OK 直接命中，不弹卡
-        with mock.patch.object(reach_gpt, "main", return_value=0) as m_reach, \
-                mock.patch.object(ask_card, "choose_from_groups") as m_card:
+        captured.clear()
+        buf2 = io.StringIO()
+        with mock.patch.object(send_codex.host, "deliver", side_effect=fake_deliver), \
+                mock.patch.object(ask_card, "choose_from_groups") as m_card, \
+                contextlib.redirect_stdout(buf2):
             code2 = send_codex.main(["--project", "proj-beta", "--confirmed", "--text", "直投唯一窗口", "--from-addr", "harbor|local|s1"])
-        self.assertEqual(code2, 0)
+        self.assertEqual(code2, 0, buf2.getvalue())
         m_card.assert_not_called()
-        self.assertIn(T_OK, m_reach.call_args.args[0])
+        self.assertFalse(captured["create_new"])
+        self.assertEqual(captured["thread"], T_OK)
 
 
 class TestAntigravityProjectCardsAndDirectNew(unittest.TestCase):
@@ -369,7 +395,7 @@ class TestDshAndBrowserCardDispatch(unittest.TestCase):
         import msg_envelope
 
         card = msg_envelope.reply_card("harbor|local|session-abc-123", to_addr="web_ai|cloud|mcp")
-        self.assertIn('collab_send(target="dsh", target_window="session-abc-123")', card)
+        self.assertIn('collab_send(target="dsh", target_window="session-abc-123"', card)
         self.assertNotIn('target="harbor"', card)
 
     def test_card_service_web_fallback_escapes_html_and_parses_query(self):

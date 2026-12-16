@@ -4,7 +4,8 @@
 
 **面向多平台 AI 工作流的统一治理、分层规则同步与跨窗口实时协作套件**
 
-[![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](VERSION)
+[![Status](https://img.shields.io/badge/状态-已封存-lightgrey.svg)](#项目状态已封存)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Node.js](https://img.shields.io/badge/node.js-20%2B%20(可选)-339933.svg)](tools/local_mcp_bridge/README.md)
@@ -13,6 +14,16 @@
 [English](README.md) | **简体中文** | [日本語](README.ja.md)
 
 </div>
+
+---
+
+## 项目状态（已封存）
+
+> **本仓库自 `v1.2.0`（2026-12-16）起正式封存，不再继续维护或新增功能。**
+>
+> 从零搭起这套多 AI 协作套件（MAR 分层规则同步、`ORIGIN` 信任边界、系统级选窗卡片、云端网页 AI 桥接与本地 Super-MCP、多端实机投递闸）是一段非常珍贵的工程经历。随着实际使用深入，接入 **CodexHost** 后意识到不少底层调度能力已有成熟宿主承接，同时日常对智能上限的要求越来越集中，主力工具也自然收敛到了少数几款核心平台（Antigravity / 网页版 Gemini / CodexHost 下的 GPT），继续维护一套大而全的自研多端胶水层已无必要。
+>
+> `v1.2.0` 是对照当前现行结构（CodexHost `host-only` 通道 ＋ 选窗卡片 v6）完成的最后一次全量脱敏同步。仓库内容按 MIT 协议永久留存，欢迎查阅或按需 Fork。
 
 ---
 
@@ -54,7 +65,7 @@ flowchart TB
 
     Gate --> DSH["DSH 桌面端（Harbor 插件）"]
     Gate --> AG["Antigravity（本机 LS 直连）"]
-    Gate --> Codex["Codex 桌面端（队列投递 / 直连）"]
+    Gate --> Codex["CodexHost（本机 RPC：auto / steer / queue）"]
     Gate --> WebAI["网页版 Gemini（浏览器桥接 + 本地 Super-MCP）"]
 ```
 
@@ -94,7 +105,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **DSH 桌面端** | `plugins/dsh-plugin-harbor/` + `tools/reach_dsh.py` | 已实测 | 支持会话身份识别、选窗与一键建窗直投 |
 | **Antigravity** | `tools/antigravity_direct.py` + `tools/antigravity_adapter.py` | 已实测 | 纯 Python 标准库直连本机 Language Server |
-| **Codex 桌面端** | `tools/send_codex.py` + `tools/codex_direct.py` + `tools/reach_gpt.py` | 已实测 | 默认 `queue` 队列投递与桌面唤醒，支持草稿兜底 |
+| **CodexHost（Codex）** | `tools/channel.py` + `tools/host_transport.py` + `tools/host_create.py` + `tools/host_members.py` + `tools/send_codex.py` | 已实测 | 本机 `host-only` RPC（默认 `auto` 忙时补话/闲时开轮、`queue`、单消息号核查与成员过滤） |
 | **网页版 Gemini** | `extensions/web-ai-bridge/` + `tools/local_mcp_bridge/` | 已实测 | 浏览器桥接队列 + 本地 Super-MCP，工具调用保持人工确认 |
 | **Cursor / Claude Code / ChatGPT** | 标准接入流 + 异步云盘门铃兜底 | 可扩展 | 暂未内置直连适配器，可按接入手册扩展 |
 
@@ -124,7 +135,7 @@ python tools/collab_send.py --list-platforms
 python -m pip install .
 ```
 
-> **两种分发成品说明**：`pip` 安装的 wheel 包含核心 Python CLI 与内置 Hub/MAR 模板；若需使用 Node.js 本地 Super-MCP（`tools/local_mcp_bridge/`）、浏览器扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）或 Windows 第二桌面脚本（`extras/second-desktop/`），请直接 `git clone` 或下载完整源码包（`kit-1.1.1.zip`）。
+> **两种分发成品说明**：`pip` 安装的 wheel 包含核心 Python CLI 与内置 Hub/MAR 模板；若需使用 Node.js 本地 Super-MCP（`tools/local_mcp_bridge/`）、浏览器扩展（`extensions/web-ai-bridge/`）、DSH Harbor 插件（`plugins/dsh-plugin-harbor/`）或 Windows 第二桌面脚本（`extras/second-desktop/`），请直接 `git clone` 或下载完整源码包（`kit-1.2.0.zip`）。
 
 初始化完成后，可将 `./my-hub/AI-BOOTSTRAP.md` 交给你的主力 AI 助手，让它先只读盘点本机环境，再给出定制搭建或存量迁移方案。
 

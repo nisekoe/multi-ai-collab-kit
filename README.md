@@ -4,7 +4,8 @@
 
 **Unified Governance, Layered Rule Sync, and Cross-Platform Live-Window Collaboration for Multi-AI Workflows**
 
-[![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](VERSION)
+[![Status](https://img.shields.io/badge/status-archived-lightgrey.svg)](#project-status-archived)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Node.js](https://img.shields.io/badge/node.js-20%2B%20(optional)-339933.svg)](tools/local_mcp_bridge/README.md)
@@ -13,6 +14,16 @@
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
 </div>
+
+---
+
+## Project Status (Archived)
+
+> **This repository is archived as of `v1.2.0` (2026-12-16) and will no longer receive feature updates.**
+>
+> Building this toolkit from scratch was a genuinely rewarding engineering journey—from layered rule sync (MAR) and `ORIGIN` trust boundaries to visual picker cards, local Super-MCP, and live-window delivery gates. Over time, adopting **CodexHost** and converging day-to-day workflows onto three primary models (Antigravity / Gemini Web / GPT via CodexHost) reduced the need to maintain a broad custom multi-client orchestration layer.
+>
+> `v1.2.0` is the final sanitized snapshot aligned with the CodexHost-backed architecture (`host-only` route + Card Service v6). The code, docs, and offline tests remain open under MIT for reference or forking.
 
 ---
 
@@ -54,7 +65,7 @@ flowchart TB
 
     Gate --> DSH["DSH Desktop (Harbor Plugin)"]
     Gate --> AG["Antigravity (Direct Local LS)"]
-    Gate --> Codex["Codex Desktop (Queue / Direct)"]
+    Gate --> Codex["CodexHost (Local RPC: auto / steer / queue)"]
     Gate --> WebAI["Web Gemini (Browser Bridge + Local Super-MCP)"]
 ```
 
@@ -94,7 +105,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **DSH Desktop** | `plugins/dsh-plugin-harbor/` + `tools/reach_dsh.py` | Verified | Supports session identity, window picker, and one-click new window |
 | **Antigravity** | `tools/antigravity_direct.py` + `tools/antigravity_adapter.py` | Verified | Pure Python stdlib local Language Server connection |
-| **Codex Desktop** | `tools/send_codex.py` + `tools/codex_direct.py` + `tools/reach_gpt.py` | Verified | Default `queue` mode with desktop wake-up and draft fallback |
+| **CodexHost (Codex)** | `tools/channel.py` + `tools/host_transport.py` + `tools/host_create.py` + `tools/host_members.py` + `tools/send_codex.py` | Verified | Local `host-only` RPC (`auto` steer/start, `queue`, single-message-ID receipt check, member filtering) |
 | **Web Gemini** | `extensions/web-ai-bridge/` + `tools/local_mcp_bridge/` | Verified | Real-time browser queue + local MCP with human tool approval |
 | **Cursor / Claude Code / ChatGPT** | Reference onboarding workflow + async bridge fallback | Extensible | No built-in direct adapter yet; see onboarding guide |
 
@@ -124,7 +135,7 @@ To install CLI entry points (`mack-init-hub`, `mack-init-rules`, `mack-mar`, `ma
 python -m pip install .
 ```
 
-> **Distribution Coverage**: The Python wheel installs the core Python CLIs and built-in Hub/MAR templates. To also use the Node.js local Super-MCP (`tools/local_mcp_bridge/`), browser extension (`extensions/web-ai-bridge/`), DSH Harbor plugin (`plugins/dsh-plugin-harbor/`), or Windows second-desktop scripts (`extras/second-desktop/`), clone this repository or download the full release archive (`kit-1.1.1.zip`).
+> **Distribution Coverage**: The Python wheel installs the core Python CLIs and built-in Hub/MAR templates. To also use the Node.js local Super-MCP (`tools/local_mcp_bridge/`), browser extension (`extensions/web-ai-bridge/`), DSH Harbor plugin (`plugins/dsh-plugin-harbor/`), or Windows second-desktop scripts (`extras/second-desktop/`), clone this repository or download the full release archive (`kit-1.2.0.zip`).
 
 Once initialized, hand `./my-hub/AI-BOOTSTRAP.md` to your primary AI assistant so it can inspect your existing setup read-only and propose a tailored plan before writing files.
 

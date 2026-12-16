@@ -15,6 +15,12 @@ from pathlib import Path
 from typing import Callable
 from uuid import UUID
 
+# Hub's load_into sets __file__ to this copy but leaves the proxy's package.
+if __package__ and __package__.rsplit(".", 1)[-1] == Path(__file__).parent.name:
+    from . import host_members
+else:
+    import host_members
+
 Address = tuple[str, str, str]
 WorkspacePolicy = Callable[[Address, str], bool]
 BUSY_WINDOW = 60
@@ -63,14 +69,13 @@ def _threads(home: Path, host_id: str) -> dict[Address, dict]:
         cols = {col["name"] for col in con.execute("PRAGMA table_info(threads)")}
         ms = "updated_at_ms" if "updated_at_ms" in cols else "NULL AS updated_at_ms"
         proj = "project_id" if "project_id" in cols else "NULL AS project_id"
-        attached = (
-            "attached_thread_parent_id"
-            if "attached_thread_parent_id" in cols
-            else "NULL AS attached_thread_parent_id"
-        )
+        # Select only known column names. Older stores omit some of these.
+        extra = ", ".join(k if k in cols else "NULL AS " + k for k in (
+            "attached_thread_parent_id", "parent_thread_id", "thread_source", "ephemeral",
+        ))
         rows = con.execute(
             "SELECT id, name, title, cwd, source, archived, updated_at, rollout_path, "
-            f"{ms}, {proj}, {attached} FROM threads"
+            f"{ms}, {proj}, {extra} FROM threads"
         ).fetchall()
     records = {address(host_id, row["id"]): dict(row) for row in rows}
     if len(records) != len(rows):
@@ -78,16 +83,15 @@ def _threads(home: Path, host_id: str) -> dict[Address, dict]:
     return records
 
 
-def _catalog(home: Path) -> dict[Address, dict]:
-    with closing(_open_readonly(home / "sqlite" / "codex.db")) as con:
-        rows = con.execute(
-            "SELECT host_id, thread_id, display_title, cwd, source_kind, "
-            "source_updated_at, missing_candidate, project_id FROM local_thread_catalog"
-        ).fetchall()
-    records = {address(row["host_id"], row["thread_id"]): dict(row) for row in rows}
-    if len(records) != len(rows):
-        raise ValueError("duplicate desktop thread address")
-    return records
+def _catalog(rows: dict[Address, dict]) -> dict[Address, dict]:
+    """从本机内核会话快照提取标题和类型，目录、状态和身份共享同一次读取。"""
+    return {key: {
+        "host_id": key[1], "thread_id": key[2],
+        "display_title": (row.get("name") or row.get("title") or "").strip(),
+        "cwd": row.get("cwd") or "", "source_kind": row.get("source") or "",
+        "source_updated_at": row.get("updated_at"), "missing_candidate": False,
+        "project_id": row.get("project_id"),
+    } for key, row in rows.items()}
 
 
 def _register(path: Path) -> dict:
@@ -110,251 +114,51 @@ def _register(path: Path) -> dict:
 
 def _is_cloud(catalog_or_reg: dict) -> bool:
     kind = catalog_or_reg.get("source_kind") or catalog_or_reg.get("kind") or ""
-    return kind.casefold() == "chatgpt"
+    return isinstance(kind, str) and kind.casefold() == "chatgpt"
 
 
-def _is_subagent_source(source: str) -> bool:
-    """识别 Codex 后台自动拉起的 subagent 子代理会话，避免污染用户可见窗口列表。"""
-    raw = str(source or "").strip()
-    if not raw:
-        return False
-    low = raw.casefold()
-    if low.startswith("subagent"):
-        return True
-    if raw.startswith("{"):
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict) and "subagent" in parsed:
-                return True
-        except ValueError:
-            return "subagent" in low
-    return False
-
-
-def _read_global_state(home: Path) -> dict:
-    """只读读取 Codex 桌面端全局状态（优先 .codex-global-state.sqlite，回退 .codex-global-state.json）。"""
-    out = {
-        "local_projects": {},
-        "project_order": [],
-        "thread_assignments": {},
-        "projectless_ids": set(),
-        "legacy_to_app_pid": {},
-    }
-    raw_map: dict[str, object] = {}
-    want_keys = (
-        "local-projects",
-        "project-order",
-        "thread-project-assignments",
-        "projectless-thread-ids",
-        "app-server-project-id-by-legacy-project-id-by-host",
-    )
-    gs_db = home / ".codex-global-state.sqlite"
-    if gs_db.is_file():
-        try:
-            with closing(_open_readonly(gs_db)) as con:
-                placeholders = ",".join("?" for _ in want_keys)
-                rows = con.execute(
-                    f"SELECT key, value FROM settings WHERE scope='global' AND key IN ({placeholders})",
-                    want_keys,
-                ).fetchall()
-            for row in rows:
-                try:
-                    raw_map[row["key"]] = json.loads(row["value"]) if isinstance(row["value"], str) else row["value"]
-                except (ValueError, TypeError):
-                    pass
-        except (OSError, ValueError, sqlite3.Error):
-            pass
-
-    if not raw_map:
-        gs_json = home / ".codex-global-state.json"
-        if gs_json.is_file():
-            try:
-                parsed = json.loads(gs_json.read_text(encoding="utf-8-sig"))
-                if isinstance(parsed, dict):
-                    for k in want_keys:
-                        if k in parsed:
-                            raw_map[k] = parsed[k]
-            except (OSError, ValueError):
-                pass
-
-    lp = raw_map.get("local-projects")
-    if isinstance(lp, dict):
-        out["local_projects"] = lp
-    po = raw_map.get("project-order")
-    if isinstance(po, list):
-        out["project_order"] = [str(x) for x in po if isinstance(x, str) and x.strip()]
-    tpa = raw_map.get("thread-project-assignments")
-    if isinstance(tpa, dict):
-        for tid, info in tpa.items():
-            if not isinstance(tid, str) or not tid.strip():
-                continue
-            pid = info.get("projectId") if isinstance(info, dict) else (info if isinstance(info, str) else "")
-            if isinstance(pid, str) and pid.strip():
-                try:
-                    out["thread_assignments"][_id(tid)] = pid.strip()
-                except ValueError:
-                    pass
-    pl = raw_map.get("projectless-thread-ids")
-    if isinstance(pl, list):
-        for tid in pl:
-            if isinstance(tid, str) and tid.strip():
-                try:
-                    out["projectless_ids"].add(_id(tid))
-                except ValueError:
-                    pass
-    mapping = raw_map.get("app-server-project-id-by-legacy-project-id-by-host")
-    if isinstance(mapping, dict):
-        for host_map in mapping.values():
-            if isinstance(host_map, dict):
-                for legacy_pid, app_pid in host_map.items():
-                    if isinstance(legacy_pid, str) and isinstance(app_pid, str) and legacy_pid and app_pid:
-                        out["legacy_to_app_pid"][legacy_pid] = app_pid
-    return out
-
-
-def _read_state_projects(home: Path) -> list[dict]:
-    """只读读取 state_5.sqlite 的 projects 与 project_roots（按 position 排序）。"""
-    items: list[dict] = []
-    try:
-        with closing(_open_readonly(home / "state_5.sqlite")) as con:
-            cols = {col["name"] for col in con.execute("PRAGMA table_info(projects)")}
-            pos_expr = "position" if "position" in cols else "rowid AS position"
-            proj_rows = con.execute(
-                f"SELECT id, name, metadata, {pos_expr} FROM projects ORDER BY position ASC, rowid ASC"
-            ).fetchall()
-            roots_by_pid: dict[str, list[str]] = defaultdict(list)
-            rcols = {col["name"] for col in con.execute("PRAGMA table_info(project_roots)")}
-            r_order = "ORDER BY position ASC, rowid ASC" if "position" in rcols else "ORDER BY rowid ASC"
-            for r in con.execute(f"SELECT project_id, path FROM project_roots {r_order}"):
-                if r["project_id"] and r["path"]:
-                    roots_by_pid[str(r["project_id"])].append(str(r["path"]))
-            for row in proj_rows:
-                pid, name = str(row["id"] or "").strip(), str(row["name"] or "").strip()
-                if not pid or not name:
-                    continue
-                aliases = {pid}
-                local_pid = ""
-                try:
-                    meta = json.loads(row["metadata"] or "{}")
-                    if isinstance(meta, dict):
-                        lp_id = meta.get("codex.localProjectId")
-                        if isinstance(lp_id, str) and lp_id.strip():
-                            local_pid = lp_id.strip()
-                            aliases.add(local_pid)
-                        backing = json.loads(meta.get("codex.chatGptBacking", "{}"))
-                        gpid = backing.get("projectId") if isinstance(backing, dict) else None
-                        if isinstance(gpid, str) and gpid.strip():
-                            aliases.add(gpid.strip())
-                except (ValueError, TypeError, AttributeError):
-                    pass
-                roots = list(roots_by_pid.get(pid, []))
-                items.append({
-                    "id": pid,
-                    "name": name,
-                    "roots": roots,
-                    "cwd": roots[0] if roots else "",
-                    "aliases": aliases,
-                    "local_pid": local_pid,
-                    "position": row["position"] if row["position"] is not None else 999999,
-                })
-    except (OSError, ValueError, sqlite3.Error):
-        pass
-    return items
+def _is_subagent_source(source) -> bool:
+    return host_members.is_subagent_source(source)
 
 
 def project_context(snapshot: Snapshot) -> dict:
-    """汇总 Codex 桌面侧边栏完整项目清单、排序、显式归属与根目录索引（含 0 会话空项目）。"""
-    gs = _read_global_state(snapshot.home)
-    state_projects = _read_state_projects(snapshot.home)
-    local_projects = gs["local_projects"]
-
+    """一个候选快照只读一次 Host 的实际项目表、排序、归属与根目录。"""
+    if getattr(snapshot, "_host_projects", None) is not None:
+        return snapshot._host_projects
+    if __package__ and __package__.rsplit(".", 1)[-1] == Path(__file__).parent.name:
+        from .channel import Host
+    else:
+        from channel import Host
+    try:
+        workspace = Host().rpc("codexhost/workspace/read")
+    except Exception as exc:
+        raise ValueError("暂时无法核对 Host 工作区，未选择项目") from exc
+    if not isinstance(workspace, dict) or not isinstance(workspace.get("projects"), list):
+        raise ValueError("Host 项目清单不完整")
+    assignments = workspace.get("assignments")
+    excluded = workspace.get("projectless")
+    pinned = workspace.get("pinnedProjects", [])
+    if not isinstance(assignments, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in assignments.items()):
+        raise ValueError("Host 会话项目关系不完整")
+    if not all(isinstance(xs, list) and all(isinstance(x, str) for x in xs) for xs in (excluded, pinned)):
+        raise ValueError("Host 的项目排序或归属数据不完整")
     projects: list[dict] = []
     alias_to_pid: dict[str, str] = {}
     by_pid: dict[str, dict] = {}
-
-    if local_projects:
-        order_ids = list(gs["project_order"])
-        for pid in local_projects:
-            if pid not in order_ids:
-                order_ids.append(pid)
-        for pid in order_ids:
-            info = local_projects.get(pid)
-            if not isinstance(info, dict):
-                continue
-            name = str(info.get("name") or "").strip()
-            if not name:
-                continue
-            roots = [str(p) for p in (info.get("rootPaths") or []) if isinstance(p, str) and p.strip()]
-            aliases = {pid}
-            backing = info.get("chatGptBacking")
-            if isinstance(backing, dict) and backing.get("projectId"):
-                aliases.add(str(backing["projectId"]))
-            app_pid = gs["legacy_to_app_pid"].get(pid)
-            if app_pid:
-                aliases.add(app_pid)
-            entry = {
-                "id": pid,
-                "key": f"pid:{pid}",
-                "name": name,
-                "roots": roots,
-                "cwd": roots[0] if roots else "",
-                "aliases": aliases,
-            }
-            projects.append(entry)
-            by_pid[pid] = entry
-
-        # 将 state_5.sqlite 的别名（app_server pid / chatGptBacking）挂载到对应 local-project
-        for sp in state_projects:
-            matched_pid = ""
-            if sp["local_pid"] and sp["local_pid"] in by_pid:
-                matched_pid = sp["local_pid"]
-            else:
-                for p in projects:
-                    if sp["id"] in p["aliases"] or (sp["aliases"] & p["aliases"]):
-                        matched_pid = p["id"]
-                        break
-                if not matched_pid:
-                    sp_roots = {_norm_path(r) for r in sp["roots"] if _norm_path(r)}
-                    for p in projects:
-                        p_roots = {_norm_path(r) for r in p["roots"] if _norm_path(r)}
-                        if label_key(p["name"]) == label_key(sp["name"]) and (not sp_roots or sp_roots == p_roots):
-                            matched_pid = p["id"]
-                            break
-            if matched_pid:
-                target = by_pid[matched_pid]
-                target["aliases"].update(sp["aliases"])
-                for r in sp["roots"]:
-                    if _norm_path(r) and all(_norm_path(x) != _norm_path(r) for x in target["roots"]):
-                        target["roots"].append(r)
-                if not target["cwd"] and target["roots"]:
-                    target["cwd"] = target["roots"][0]
-    else:
-        seen_sig: set[tuple[str, tuple[str, ...]]] = set()
-        for sp in state_projects:
-            sig = (label_key(sp["name"]), tuple(sorted(_norm_path(r) for r in sp["roots"] if _norm_path(r))))
-            if sig in seen_sig and sig[1]:
-                # 合并同名同根目录的历史重复项目别名
-                for existing in projects:
-                    ex_sig = (
-                        label_key(existing["name"]),
-                        tuple(sorted(_norm_path(r) for r in existing["roots"] if _norm_path(r))),
-                    )
-                    if ex_sig == sig:
-                        existing["aliases"].update(sp["aliases"])
-                        break
-                continue
-            seen_sig.add(sig)
-            entry = {
-                "id": sp["id"],
-                "key": f"pid:{sp['id']}",
-                "name": sp["name"],
-                "roots": list(sp["roots"]),
-                "cwd": sp["cwd"],
-                "aliases": set(sp["aliases"]),
-            }
-            projects.append(entry)
-            by_pid[sp["id"]] = entry
-
+    for info in workspace["projects"]:
+        if not isinstance(info, dict):
+            raise ValueError("Host 项目不是有效记录")
+        pid, name, roots = info.get("id"), info.get("name"), info.get("rootPaths")
+        if not isinstance(pid, str) or not pid.strip() or pid in by_pid or not isinstance(name, str) or not name.strip():
+            raise ValueError("Host 项目缺少名称或标识重复")
+        if not isinstance(roots, list) or not all(isinstance(r, str) and r.strip() for r in roots):
+            raise ValueError("Host 项目根目录不完整")
+        entry = {"id": pid, "key": "pid:" + pid, "name": name.strip(), "roots": list(roots),
+                 "cwd": roots[0] if roots else "", "aliases": {pid}}
+        projects.append(entry)
+        by_pid[pid] = entry
+    priority = dict(zip(pinned, range(len(pinned))))
+    projects.sort(key=lambda x: priority.get(x["id"], len(pinned)))
     name_by_pid: dict[str, str] = {}
     proj_roots: list[tuple[str, str, str]] = []
     roots_by_pid: dict[str, list[str]] = {}
@@ -368,20 +172,21 @@ def project_context(snapshot: Snapshot) -> dict:
         for r in roots:
             proj_roots.append((r, name, pid))
 
-    return {
+    snapshot._host_projects = {
         "projects": projects,
         "by_pid": by_pid,
         "alias_to_pid": alias_to_pid,
         "name_by_pid": name_by_pid,
         "proj_roots": proj_roots,
         "roots_by_pid": roots_by_pid,
-        "thread_assignments": gs["thread_assignments"],
-        "projectless_ids": gs["projectless_ids"],
+        "thread_assignments": dict(assignments),
+        "projectless_ids": set(excluded),
     }
+    return snapshot._host_projects
 
 
 def list_projects(snapshot: Snapshot) -> list[dict]:
-    """返回按桌面侧边栏顺序排列的全部 Codex 项目（含 0 会话空项目）。"""
+    """按 Host 置顶顺序和项目顺序返回全部项目，含空项目。"""
     return list(project_context(snapshot)["projects"])
 
 
@@ -420,7 +225,7 @@ def _norm_path(p: str) -> str:
 
 
 def _project_of(cat_pid, cwd, name_by_pid, roots) -> str:
-    """显式 project_id 优先；否则 cwd 最长前缀落 project_roots 归组（镜像桌面侧边栏）。"""
+    """显式 project_id 优先；否则 cwd 最长前缀落 project_roots 归组（对齐 Host 侧边栏）。"""
     if cat_pid and cat_pid in name_by_pid:
         return name_by_pid[cat_pid]
     cw = _norm_path(cwd)
@@ -437,7 +242,7 @@ def _project_of(cat_pid, cwd, name_by_pid, roots) -> str:
 
 
 def project_groups(snapshot: Snapshot) -> tuple[dict, list, dict]:
-    """返回 Codex 桌面项目索引 (name_by_pid, proj_roots, roots_by_pid)，供选窗分组复用。"""
+    """返回 Codex Host 项目索引 (name_by_pid, proj_roots, roots_by_pid)，供选窗分组复用。"""
     ctx = project_context(snapshot)
     return ctx["name_by_pid"], ctx["proj_roots"], ctx["roots_by_pid"]
 
@@ -469,7 +274,6 @@ def project_of_thread(
     explicit_candidates = (
         ctx["thread_assignments"].get(tid) or "",
         str(thread.get("project_id") or "").strip(),
-        str(cat.get("project_id") or "").strip(),
     )
     for raw_pid in explicit_candidates:
         if not raw_pid:
@@ -512,6 +316,7 @@ class Snapshot:
     catalog: dict[Address, dict]
     bindings: dict[Address, dict]
     sources: dict[str, str]
+    host_exclusions: dict[str, str] | None = None
 
     @property
     def keys(self) -> set[Address]:
@@ -523,15 +328,23 @@ class Snapshot:
 
 
 def read_snapshot(*, host_id: str, codex_home: Path, registry_path: Path) -> Snapshot:
-    """Read the three sources in full. A failed source is distinct from an empty one."""
+    """Read the thread inventory and one local Host membership snapshot. A failed source is distinct from an empty one."""
     if not isinstance(host_id, str) or not host_id.strip():
         raise ValueError("missing host ID")
     home = Path(codex_home).expanduser().absolute()
     threads, state_status = _read_source(lambda: _threads(home, host_id))
-    catalog, cat_status = _read_source(lambda: _catalog(home))
+    catalog, cat_status = _read_source(lambda: _catalog(threads or {}))
     registry, reg_status = _read_source(lambda: _register(Path(registry_path)))
     threads, catalog = threads or {}, catalog or {}
     registry = registry or {"lines": []}
+    exclusions, member_status = _read_source(host_members.read_exclusions)
+
+    # send_codex also reads catalog.display_title directly. Update only this
+    # in-memory view, retaining catalog presence, manual aliases and projects.
+    for key, row in catalog.items():
+        name = (threads.get(key, {}).get("name") or "").strip()
+        if name:
+            row["display_title"] = name
 
     # A legacy row has no host. Bind only when the complete inventories identify one address.
     current_ids = defaultdict(list)
@@ -559,7 +372,9 @@ def read_snapshot(*, host_id: str, codex_home: Path, registry_path: Path) -> Sna
         reg_status = "unbound_or_duplicate"
     return Snapshot(
         host_id, home, registry, threads, catalog, bindings,
-        {"threads": state_status, "catalog": cat_status, "registry": reg_status},
+        {"threads": state_status, "catalog": cat_status, "registry": reg_status,
+         "host_members": member_status},
+        exclusions,
     )
 
 
@@ -573,7 +388,7 @@ def _display_title(snapshot: Snapshot, key: Address) -> str:
     thread = snapshot.threads.get(key, {})
     catalog = snapshot.catalog.get(key, {})
     return (
-        catalog.get("display_title") or thread.get("name") or thread.get("title")
+        (thread.get("name") or "").strip() or catalog.get("display_title") or thread.get("title")
         or snapshot.bindings.get(key, {}).get("display_title") or f"Codex {key[2][:8]}"
     )
 
@@ -698,14 +513,17 @@ def verify_target(
         return VerifiedTarget("no_local_record")
     if thread.get("archived"):
         return VerifiedTarget("archived")
-    if (thread.get("source") or "").casefold() == "exec":
+    if str(thread.get("source") or "").casefold() == "exec":
         binding = snapshot.bindings.get(key) or {}
         if not binding.get("created_by_kit"):
             return VerifiedTarget("source_exec")
-    if _is_subagent_source(thread.get("source") or ""):
-        return VerifiedTarget("subagent_thread")
-    if str(thread.get("attached_thread_parent_id") or "").strip():
-        return VerifiedTarget("attached_child_thread")
+    reason = host_members.non_primary_reason(thread)
+    if reason:
+        return VerifiedTarget(reason)
+    if snapshot.host_exclusions is None:
+        return VerifiedTarget("host_members_unavailable")
+    if key[2] in snapshot.host_exclusions:
+        return VerifiedTarget(snapshot.host_exclusions[key[2]])
     cwd = thread.get("cwd") or ""
     if workspace_allowed is not None and (not cwd or not workspace_allowed(key, cwd)):
         return VerifiedTarget("workspace_protected")
@@ -736,6 +554,8 @@ def delivery_state(codex_home: Path, thread_id: str) -> tuple[str, int]:
 
 def registration_lines(snapshot: Snapshot) -> list[dict]:
     """Refresh machine fields without transferring human data between addresses."""
+    if snapshot.host_exclusions is None:
+        raise ValueError("Host membership unavailable; keep previous registry")
     lines = []
     for key in sorted(snapshot.keys):
         old = snapshot.bindings.get(key, {})
@@ -777,6 +597,11 @@ def enumerate(
     ctx = project_context(snapshot)
     name_by_pid, proj_roots, roots_by_pid = ctx["name_by_pid"], ctx["proj_roots"], ctx["roots_by_pid"]
     for key in sorted(snapshot.keys):
+        if key[1] == host_id and (
+            key[2] in (snapshot.host_exclusions or {})
+            or host_members.non_primary_reason(snapshot.threads.get(key, {}))
+        ):
+            continue
         thread = snapshot.threads.get(key, {})
         cat = snapshot.catalog.get(key, {})
         binding = snapshot.bindings.get(key, {})
@@ -798,14 +623,14 @@ def enumerate(
         proj_key, proj_name, _ = project_of_thread(
             snapshot, key, name_by_pid, proj_roots, roots_by_pid, context=ctx
         )
-        eff_pid = proj_key[4:] if proj_key.startswith("pid:") else (cat.get("project_id") or "")
+        eff_pid = proj_key[4:] if proj_key.startswith("pid:") else ""
         candidates.append({
             "leg": key[0],
             "hostId": key[1],
             "id": key[2],
             "alias": alias,
             "display_title": title,
-            "title": alias or title,
+            "title": (thread.get("name") or "").strip() or alias or title,
             "role": role if role in ROLES else "unknown",
             "cwd": thread.get("cwd") or cat.get("cwd") or "",
             "status": status,

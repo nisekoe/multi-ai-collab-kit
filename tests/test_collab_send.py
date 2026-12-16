@@ -104,8 +104,12 @@ class CollabSendTest(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, f"flags={flags} err={p.stderr}")
                 res = json.loads(p.stdout)
                 self.assertTrue(res["dry_run"])
-                self.assertTrue(res["origin_wrapped"])
-                self.assertIn("[ORIGIN peer_agent=planner_bot | trust=peer_only | no_irreversible_approval]", res["body_preview"])
+                if res["platform"] == "codex":
+                    self.assertFalse(res["origin_wrapped"])
+                    self.assertIn("--peer-agent", res["command"])
+                else:
+                    self.assertTrue(res["origin_wrapped"])
+                    self.assertIn("[ORIGIN peer_agent=planner_bot | trust=peer_only | no_irreversible_approval]", res["body_preview"])
                 joined_cmd = " ".join(res["command"])
                 self.assertIn(expected_token, joined_cmd)
                 if "--from-addr" in flags:

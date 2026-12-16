@@ -91,7 +91,12 @@ class TestReachDshDirectNewWindow(unittest.TestCase):
                 mock.patch.object(reach_dsh.CP, "post_json_soft", side_effect=fake_post), \
                 mock.patch.object(reach_dsh, "_ask_desktop_via_card") as m_card, \
                 mock.patch.object(reach_dsh, "record", return_value=True), \
-                mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-sender-1"}, clear=False):
+                mock.patch.dict(os.environ, {
+                    "ANTIGRAVITY_CONVERSATION_ID": "conv-sender-1",
+                    "CODEX_THREAD_ID": "",
+                    "DSH_SESSION_ID": "",
+                    "KIT_FROM_ADDR": "",
+                }, clear=False):
             code = reach_dsh.main(["--new", "--origin", "reviewer", "--text", "请归档本次记录"])
 
         self.assertEqual(code, 0)

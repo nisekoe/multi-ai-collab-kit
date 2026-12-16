@@ -69,7 +69,8 @@ class ServiceEnsureTests(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertIsInstance(data, dict)
             self.assertEqual(data.get("service"), "card_service")
-            self.assertEqual(data.get("version"), 5)
+            self.assertEqual(data.get("version"), 6)
+            self.assertEqual(data.get("codex_route"), "host-only")
             self.assertIn("desktop_ok", data)
             self.assertIn("tk_ready", data)
             self.assertIn("tk_heartbeat_age_s", data)
@@ -99,6 +100,8 @@ class ServiceEnsureTests(unittest.TestCase):
             health_status = 200
             health_payload = {
                 "service": "card_service",
+                "version": 6,
+                "codex_route": "host-only",
                 "ok": False,
                 "pid": 12345,
                 "session_id": 0,
@@ -126,6 +129,8 @@ class ServiceEnsureTests(unittest.TestCase):
             health_status = 200
             health_payload = {
                 "service": "card_service",
+                "version": 6,
+                "codex_route": "host-only",
                 "ok": False,
                 "pid": 12345,
                 "session_id": 1,

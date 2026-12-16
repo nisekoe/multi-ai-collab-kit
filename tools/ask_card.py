@@ -121,7 +121,6 @@ def choose_from_groups(
     title: str = "选择接收消息的 Codex 窗口",
     subtitle: str = "",
     asker: str = "",
-    codex_draft_prompt: str = "",
 ) -> dict | None:
     """发分组单选卡片并返回用户所选的完整选项字典。"""
     normalized: list[dict] = []
@@ -142,8 +141,6 @@ def choose_from_groups(
         payload["subtitle"] = subtitle
     if asker:
         payload["asker"] = asker
-    if codex_draft_prompt:
-        payload["codex_draft_prompt"] = codex_draft_prompt
     return _request_card(payload, flat, timeout)
 
 

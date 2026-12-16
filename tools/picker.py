@@ -14,6 +14,7 @@ import dataclasses
 import os
 from pathlib import Path
 
+import msg_envelope as ME
 import window_picker as wp
 import paths
 
@@ -21,7 +22,7 @@ CORE_FIELDS = [f.name for f in dataclasses.fields(wp.UnifiedCandidate)]
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
 GPT_REG = paths.codex_registry_path(for_write=True)
 
-# 受保护工作区硬隔离（红线）：复用 codex_picker_adapter 单一真相源（与 reach_gpt 提交前同口径）
+# 受保护工作区硬隔离（红线）：复用 codex_picker_adapter 单一真相源（与 Host 提交前同口径）
 LOCAL_HOST_ID = "local"  # 受信任的本机 codex 存储 host；异 host 由 verify_target 判 host_mismatch
 
 
@@ -153,13 +154,17 @@ def dispatch(candidate: wp.UnifiedCandidate, text: str, peer_agent: str = "deskt
             return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "codex", "stage": "pre_commit_reverify",
                                           "reason": verdict.reason})
         # 比对选中与当前的规范 cwd（选中后漂移即拒，需重新点名；GPT 清单 #5）
-        import urllib.parse as _up
+        from datetime import datetime
         cur_cwd = cxa.fs_path_key(snap.threads.get(key, {}).get("cwd") or "")
         sel_cwd = cxa.fs_path_key(candidate.cwd or "")
         if cur_cwd != sel_cwd:
             return (wp.EXIT_UNQUALIFIED, {"ok": False, "leg": "codex", "stage": "pre_commit_reverify",
                                           "reason": "cwd_drift"})
-        route = ["tools/send_codex.py", "--thread", candidate.id, "--confirmed", "--file", "<正文文件>"]
+        route = [str(Path(__file__).resolve().with_name("send_codex.py")), "--thread", candidate.id,
+                 "--confirmed", "--mode", "auto",
+                 "--expected-cwd", candidate.cwd or "", "--file", "<正文文件>"]
+        if peer_agent and peer_agent != "desktop_bot":
+            route.extend(["--peer-agent", peer_agent])
         return (wp.EXIT_OK, {"ok": True, "dry_run": dry_run, "leg": "codex", "verified": True,
                              "route": route, "note": "pre-commit re-verify passed; deliver via send_codex"})
     if candidate.leg == "harbor":
@@ -169,20 +174,17 @@ def dispatch(candidate: wp.UnifiedCandidate, text: str, peer_agent: str = "deskt
     return (wp.EXIT_ENV, {"ok": False, "reason": "unknown_leg", "leg": candidate.leg})
 
 def commit_codex(candidate: wp.UnifiedCandidate, text: str, dry_run: bool = True,
-                 expected_cwd=None, registry_path=None) -> tuple[int, dict]:
-    """经统一投递入口提交已复验的 Codex 地址。
-
-    选中地址经 --thread 传入；reach_gpt 在实际提交前（:566）复用同一
-    codex_picker_adapter.default_workspace_allowed 工作区授权＋cwd 漂移校验。
-    dry_run=True 走 reach_gpt --dry-run（只读、不真投、不耗额度），验证整条授权链。
-    调用前应先经 dispatch 的提交前复验（受信任 host＋资格＋cwd 一致）。
-    """
+                 expected_cwd=None, registry_path=None, *, peer_agent="desktop_bot",
+                 from_addr="", mode="auto") -> tuple[int, dict]:
+    """经本机 Host 入口复验选中工作区，机器回执以本次消息号、线程与退出码为准。"""
+    if mode not in ("auto", "queue"):
+        return wp.EXIT_ENV, {"ok": False, "leg": "codex", "reason": "invalid_mode"}
     import json as _json
     import os
     import subprocess
     import sys
     import tempfile
-    import urllib.parse as _up
+    from datetime import datetime
     import uuid
     import codex_picker_adapter as cxa
     # 发送入口拿「选窗时的工作区」：提交前按受信任 host 复验资格＋比对选中 cwd 与当前 cwd
@@ -209,22 +211,33 @@ def commit_codex(candidate: wp.UnifiedCandidate, text: str, dry_run: bool = True
             tmp = tf.name
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as rf:
             result_tmp = rf.name
-        nonce = uuid.uuid4().hex
+        header = ME.parse(text)
+        nonce = header.get("msgId") or ("m-" + datetime.now().strftime("%Y%m%d-%H%M-") + uuid.uuid4().hex[:16])
+        sender = ME.infer_from_addr(from_addr or header.get("from", ""))
+        if (from_addr or header.get("from")) and not sender:
+            return wp.EXIT_ENV, {"ok": False, "leg": "codex", "reason": "invalid_sender"}
         cmd = [sys.executable, reach, "--thread", candidate.id, "--confirmed", "--file", tmp,
                "--nonce", nonce, "--registry", str(reg),  # pinned 登记册贯穿桥子进程（GPT复审#4）
                "--result-file", result_tmp]  # 机器结果独立通道（GPT桥复审#5：回复文本不可污染状态）
         eff_cwd = expected_cwd if expected_cwd is not None else candidate.cwd
         if eff_cwd is not None:
             cmd += ["--expected-cwd", eff_cwd]  # 显式空cwd也传发送入口复验（None=未提供才省略，GPT终审）
-        cmd += ["--dry-run"] if dry_run else ["--mode", "queue"]
+        cmd += ["--mode", mode, "--message-id", nonce]
+        if peer_agent and peer_agent != "desktop_bot":
+            cmd += ["--peer-agent", peer_agent]
+        if sender:
+            cmd += ["--from-addr", ME.cli_safe_addr(sender)]
+        if dry_run:
+            cmd.append("--dry-run")
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=120)
             rc, out = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
         except subprocess.TimeoutExpired as exc:
-            # 晚到结果：桥可能已投达（queue 判达轮询超父进程预算）；nonce 回执仍可归属本次（GPT复审#5）
+            # 超时有可能已提交，只凭原消息号回查。
             partial = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
             return (wp.EXIT_ENV, {"ok": False, "leg": "codex", "dry_run": dry_run, "reason": "commit_timeout",
-                                  "timeout": True, "nonce": nonce, "exit": None, "output": (partial or "")[-800:]})
+                                  "timeout": True, "nonce": nonce, "exit": None, "output": (partial or "")[-800:],
+                                  "status": "unknown", "resultKnown": False, "do_not_retry": not dry_run})
         # 机器状态只读结构化结果文件，绝不从混有回复的stdout取REASON（GPT桥复审#5）
         machine = {}
         try:
@@ -236,21 +249,31 @@ def commit_codex(candidate: wp.UnifiedCandidate, text: str, dry_run: bool = True
             machine = {}
         # 机器结果按 nonce/thread/exit 校验归属本次（GPT第三轮#1）：不匹配不采信
         if (machine.get("nonce") != nonce or machine.get("thread") != candidate.id
-                or machine.get("exit") != rc):
+                or machine.get("messageId") != nonce or machine.get("transport") != "Codex Host"
+                or type(machine.get("exit")) is not int or machine.get("exit") != rc):
             machine = {}
         reason = str(machine.get("reason") or "")
         payload = {"ok": rc == 0, "leg": "codex", "dry_run": dry_run, "exit": rc,
                    "nonce": nonce, "output": out[-800:],
                    "note": "已选地址经统一入口提交，保留发送前工作区复验"}
-        if isinstance(machine.get("landed"), bool):
-            payload["landed_hint"] = machine["landed"]
-        if "resultKnown" in machine:
-            payload.update(status=machine.get("status"), resultKnown=machine["resultKnown"])
+        state = machine.get("status", machine.get("state"))
+        known = machine.get("resultKnown")
+        if state not in ("consumed", "queued", "refused") or known is not True:
+            state = "unknown"
+        payload.update(status=state, resultKnown=state != "unknown")
+        if not dry_run:
+            payload["landed_hint"] = (state == "consumed" and machine.get("landed") is True
+                                      and machine.get("dry_run", False) is False and rc == 0)
+            payload["do_not_retry"] = state != "refused"
+            if state == "unknown" or (state == "consumed" and not payload["landed_hint"]):
+                payload.update(ok=False, status="unknown", resultKnown=False, note="Host 回执未核实，只查原消息号，勿重发")
+            elif state == "refused":
+                payload["ok"] = False
         if reason:
             payload["reason"] = reason  # 结构化拒绝：编排层按 reason 分流权威/瞬时
         elif rc != 0:
             payload["reason"] = "bridge_exit_%d" % rc  # 结果文件缺失只给类别，不解析文本
-        return (rc, payload)
+        return (rc if rc or payload["ok"] else wp.EXIT_ENV, payload)
     except Exception as exc:  # noqa: BLE001
         return (wp.EXIT_ENV, {"ok": False, "leg": "codex", "reason": "commit_error:%s" % type(exc).__name__})
     finally:
@@ -264,21 +287,17 @@ def commit_codex(candidate: wp.UnifiedCandidate, text: str, dry_run: bool = True
 
 def dispatch_for_slot(*, candidate: wp.UnifiedCandidate, text: str, dry_run: bool = True,
                       expected_cwd=None, registry_path=None,
-                      peer_agent: str = "desktop_bot") -> tuple[int, dict]:
+                      peer_agent: str = "desktop_bot", from_addr: str = "", mode: str = "auto") -> tuple[int, dict]:
     """编排层 dispatch_fn 关键字契约（调度层契约v0.3 §一.4/8，2026-11-22）。
 
     各腿真投＋可核验 DeliveryEvidence（payload["delivery_evidence"]，仅真判达时出现）：
     - antigravity：deliver 正文指纹＋step增长判达（stage verified/delivered_running ∧ matchedBodyFingerprint）
       → evidence_type=antigravity_verified_step，message_id=clientMessageId。
-    - codex：commit_codex 真投 → 读 reach_gpt 回执（与 reach_gpt:110 同一 resolve 口径）「正文进了」=True
-      → evidence_type=codex_reach_gpt_verified，message_id=回执引用（at＋thread 唯一定位该记录）。
-      exit5＋已landed＝送达在跑（勿重投），归一为 ok；exit5＋未landed＝瞬时失败（编排层 need_evidence）。
+    - codex：只采信 Host 对本次消息的 consumed 回执。证据类型沿用 Hub project_slots 既有枚举。
     - harbor：枚举/回执核验待重启批 → 拒投（stub），绝不假报送达。
     路线预览/dry_run/仅受理/失败一律不产 verified 证据（内部守则（略）：绑定只认可核验判达）。
     """
     import datetime as _dt
-    import json as _json
-    import time as _time
     leg = candidate.leg
     if leg == "antigravity":
         import antigravity_adapter as pa
@@ -386,16 +405,13 @@ def dispatch_for_slot(*, candidate: wp.UnifiedCandidate, text: str, dry_run: boo
         return code, payload
     if leg == "codex":
         tkey = ["codex", candidate.hostId, candidate.id]
-        if dry_run:
-            code, payload = commit_codex(candidate, text, dry_run=True,
-                                         expected_cwd=expected_cwd, registry_path=registry_path)
-            payload = dict(payload or {})
-            payload["target_key"] = tkey
-            return code, payload
-        code, payload = commit_codex(candidate, text, dry_run=False,
-                                     expected_cwd=expected_cwd, registry_path=registry_path)
+        code, payload = commit_codex(candidate, text, dry_run=dry_run,
+                                     expected_cwd=expected_cwd, registry_path=registry_path,
+                                     peer_agent=peer_agent, from_addr=from_addr, mode=mode)
         payload = dict(payload or {})
         payload["target_key"] = tkey
+        if dry_run:
+            return code, payload
         # 权威拒绝（exit6 资格/漂移，REASON 结构化）原样上抛：编排层据此标 stale（GPT复审#5）
         if code == wp.EXIT_UNQUALIFIED:
             payload.setdefault("reason", "unqualified")
@@ -405,50 +421,22 @@ def dispatch_for_slot(*, candidate: wp.UnifiedCandidate, text: str, dry_run: boo
             payload["ok"] = False
             payload["reason"] = "busy_window"
             return 7, payload
-        # 判达归属本次提交：只认本次 nonce 的回执（同秒旧回执/同前缀旧正文一律不归属，GPT复审#1）
-        nonce = str(payload.get("nonce") or "")
-        entry = None
-        if nonce:
-            receipt_path = paths.state_path("codex_receipt.json", for_write=True)
-            try:
-                with open(receipt_path, "r", encoding="utf-8") as fh:
-                    rows = _json.load(fh)
-                hits = [r for r in rows if isinstance(r, dict) and r.get("nonce") == nonce
-                        and r.get("thread") == candidate.id]
-                if hits:
-                    entry = max(hits, key=lambda r: str(r.get("at") or ""))
-            except Exception:  # noqa: BLE001
-                entry = None
-        receipt_landed = bool(entry and entry.get("正文进了"))
-        if receipt_landed:
-            at = str(entry.get("at") or "")
-            try:
-                delivered_at = _dt.datetime.strptime(at, "%Y-%m-%d %H:%M:%S").astimezone().isoformat(timespec="seconds")
-            except Exception:  # noqa: BLE001
-                delivered_at = at
-            payload.update({
-                "ok": True, "landed": True, "exit": code,
-                "delivery_evidence": {
-                    "leg": "codex", "target_key": tkey,
-                    "evidence_type": "codex_reach_gpt_verified",
-                    "message_id": "gpt-receipt:%s" % nonce,
-                    "delivered_at": delivered_at,
-                    "verified": True, "dry_run": False, "route_only": False,
-                },
+        nonce = payload.get("nonce")
+        if (code == wp.EXIT_OK and nonce and payload.get("status") == "consumed"
+                and payload.get("resultKnown") is True and payload.get("landed_hint") is True):
+            payload.update(ok=True, landed=True, delivery_evidence={
+                "leg": "codex", "target_key": tkey, "transport": "codexhost",
+                "evidence_type": "codex_host_verified", "message_id": nonce,
+                "delivered_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                "verified": True, "dry_run": False, "route_only": False,
             })
-            if code != wp.EXIT_OK:
-                payload["note"] = "正文已确认进rollout、GPT在跑（exit%s）；勿重投，--tail观察终态" % code
             return wp.EXIT_OK, payload
-        # 缺回执：按校验过的机器结果保留待核/勿重投，绝不从stdout判landed（GPT第三轮#1）
-        if payload.get("landed_hint") is True:
-            payload.update({"ok": False, "landed": True, "reason": "codex_receipt_missing",
-                            "note": "机器结果确认正文已落盘但无本次nonce回执，勿重投；人工 --tail 核验"})
+        payload.update(ok=False, landed=False)
+        if payload.get("do_not_retry"):
+            payload["note"] = "尚未证实正文已进入会话，按原消息号核对，勿重发"
+        payload.setdefault("reason", "codex_" + (payload.get("status") or "unknown"))
+        if payload.get("do_not_retry"):
             return wp.EXIT_ENV, payload
-        payload.update({"ok": False, "landed": False})
-        if payload.get("timeout"):
-            payload["reason"] = "commit_timeout"  # 晚到结果未知：瞬时→need_evidence（GPT复审#5）
-        else:
-            payload.setdefault("reason", "codex_not_landed")
         return (code if code not in (wp.EXIT_OK, None) else wp.EXIT_ENV), payload
     if leg == "harbor":
         return (wp.EXIT_ENV, {"ok": False, "leg": "harbor", "reason": "harbor_delivery_stub",

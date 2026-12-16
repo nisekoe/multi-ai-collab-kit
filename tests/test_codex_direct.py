@@ -133,15 +133,9 @@ class CodexDirectOfflineTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     codex_direct.verify_rollout({"id": "tid-wrong", "path": str(rollout)}, "tid-1", body)
 
-    def test_reach_gpt_wake_thread_honors_no_wake(self) -> None:
-        with (
-            mock.patch.object(reach_gpt.os, "name", "nt"),
-            mock.patch.object(reach_gpt.codex_draft, "activate_codex_uri") as act_mock,
-        ):
-            reach_gpt._wake_thread("tid-abc", no_wake=True)
-            act_mock.assert_not_called()
-            reach_gpt._wake_thread("tid-abc", no_wake=False)
-            act_mock.assert_called_once_with("codex://threads/tid-abc")
+    def test_reach_gpt_is_readonly_registry_lookup(self) -> None:
+        self.assertTrue(hasattr(reach_gpt, "read_snapshot"))
+        self.assertTrue(hasattr(reach_gpt, "tail_events"))
 
 
 if __name__ == "__main__":

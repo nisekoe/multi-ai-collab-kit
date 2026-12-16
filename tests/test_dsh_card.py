@@ -79,7 +79,14 @@ class _ScriptedCardHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/api/health"):
-            return self._reply({"service": "card_service", "ok": True, "desktop_ok": True, "tk_ready": True})
+            return self._reply({
+                "service": "card_service",
+                "version": 6,
+                "codex_route": "host-only",
+                "ok": True,
+                "desktop_ok": True,
+                "tk_ready": True,
+            })
         qid = self.path.split("id=", 1)[-1] if "id=" in self.path else "card-0"
         idx = int(qid.split("-")[-1])
         ans = self.server.answers[idx]
@@ -136,10 +143,9 @@ class DshCardAndProxyTest(unittest.TestCase):
                     dsh_draft,
                     "request_new_session_from_channel",
                     return_value={"ok": True, "created": True, "sessionId": "session-auto-9999", "opened": True},
-                ) as create_mock, mock.patch.object(card_service.codex_draft, "request_draft") as codex_mock:
-                    card_service._answer_on_desktop(rec_dsh_created, 0, "")
+                ) as create_mock:
+                    card_service._answer_on_desktop(rec_dsh_created, 0)
                 create_mock.assert_called_once()
-                codex_mock.assert_not_called()
                 saved = card_service._read("c_dsh_created")
                 self.assertTrue(saved["desktop_draft_requested"])
                 self.assertEqual(saved["created_session_id"], "session-auto-9999")
@@ -156,24 +162,22 @@ class DshCardAndProxyTest(unittest.TestCase):
                     "request_new_session_from_channel",
                     return_value={"ok": False, "created": False, "opened": True, "error": "refused"},
                 ):
-                    card_service._answer_on_desktop(rec_dsh_open, 0, "")
+                    card_service._answer_on_desktop(rec_dsh_open, 0)
                 saved_open = card_service._read("c_dsh_open")
                 self.assertTrue(saved_open["desktop_draft_requested"])
                 self.assertNotIn("created_session_id", saved_open)
 
-                # 3. Codex branch unchanged
+                # 3. CodexHost (host-only) leaves creation to send_codex, not desktop draft
                 rec_codex = {
                     "id": "c_codex_ok",
                     "status": "pending",
-                    "flat": [{"id": "__new__:C:/work", "action": "new_window", "cwd": "C:/work"}],
+                    "flat": [{"id": "__new__:C:/work", "action": "new_window", "app": "codex", "cwd": "C:/work"}],
                 }
                 card_service._write(rec_codex)
-                with mock.patch.object(card_service.codex_draft, "request_draft") as codex_mock, \
-                        mock.patch.object(dsh_draft, "request_new_session_from_channel") as dsh_mock:
-                    card_service._answer_on_desktop(rec_codex, 0, "hello prompt")
-                codex_mock.assert_called_once_with("C:/work", "hello prompt")
+                with mock.patch.object(dsh_draft, "request_new_session_from_channel") as dsh_mock:
+                    card_service._answer_on_desktop(rec_codex, 0)
                 dsh_mock.assert_not_called()
-                self.assertTrue(card_service._read("c_codex_ok")["desktop_draft_requested"])
+                self.assertEqual(card_service._read("c_codex_ok")["choice"], 0)
 
     def test_reach_dsh_ask_one_click_create_delivers_directly(self):
         fake_side = {"base": "http://127.0.0.1:9999", "token": "tok", "session_cwd": "default-workspace"}
@@ -194,6 +198,7 @@ class DshCardAndProxyTest(unittest.TestCase):
             try:
                 out = io.StringIO()
                 with mock.patch.dict(os.environ, {"CARD_PORT": str(server.server_port)}), \
+                        mock.patch.object(dsh_draft, "list_dsh_workspaces", return_value=[]), \
                         mock.patch.object(CP, "desktop_bot", return_value=fake_side), \
                         mock.patch.object(CP, "refresh_identity", return_value={"ok": True}), \
                         mock.patch.object(CP, "resolve_desktop_session", side_effect=[initial_err, created_ok]) as res_mock, \
@@ -227,6 +232,7 @@ class DshCardAndProxyTest(unittest.TestCase):
             try:
                 out = io.StringIO()
                 with mock.patch.dict(os.environ, {"CARD_PORT": str(server.server_port)}), \
+                        mock.patch.object(dsh_draft, "list_dsh_workspaces", return_value=[]), \
                         mock.patch.object(CP, "desktop_bot", return_value=fake_side), \
                         mock.patch.object(CP, "refresh_identity", return_value={"ok": True}), \
                         mock.patch.object(CP, "resolve_desktop_session", side_effect=[initial_err, rescan_ok]), \

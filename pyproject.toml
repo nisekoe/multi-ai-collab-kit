@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "multi-ai-collab-kit"
-version = "1.1.1"
+version = "1.2.0"
 description = "Unified governance (MAR layered rule sync) and cross-platform live-window / cloud web AI collaboration toolkit"
 readme = "README.md"
 requires-python = ">=3.10"

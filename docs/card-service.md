@@ -15,7 +15,7 @@
 ## 二、接口（只绑 127.0.0.1）
 
 - `POST /api/request`：`{title, subtitle, groups:[{title, kind, q, options:[{label, description, tags, id}]}]}`
-- `GET  /api/health`：返回 `{ok, pid, session_id, winstation, desktop, desktop_ok}`，用于识别是否运行在真实交互式桌面（`WinSta0\Default`）
+- `GET  /api/health`：返回 `{service, version: 6, codex_route: "host-only", ok, pid, session_id, winstation, desktop, desktop_ok}`，用于识别是否运行在真实交互式桌面（`WinSta0\Default`）且为最新 v6 版本；Windows 下启用 `SO_EXCLUSIVEADDRUSE` 确保同一端口仅有一个监听实例。
 - `GET  /api/pending`：还有哪些没选
 - `POST /api/answer`：`{id, choice}`（单选）或 `{id, choices:[...]}`（多问）
 - `GET  /api/result?id=`：取结果
@@ -27,7 +27,7 @@
 ## 三、交互约定（实测后定下）
 
 - 每组一个浅底面板，里面是白色卡片条；组头带类型徽标（项目 / 无分类对话 / 对话 / 快捷操作）。
-- 组头右上角只统计真实会话条数（不把末尾「＋ 新建窗口」算作对话条数，空项目显示 `0 条` + 新建按钮）；超过单组展示上限（12 条）时明确标注 `显示 X/Y 条`，并始终保留末尾的新建窗口选项不被截断。
+- 组头右上角只统计真实会话条数（不把末尾「＋ 新建窗口」算作对话条数，空项目显示 `0 条` + 新建按钮）；超过单组展示上限（12 条）时明确标注 `显示 X/Y 条`，并始终保留末尾的新建窗口选项不被截断；长卡片顶部额外固定「＋ 新建窗口」快捷按钮/项目下拉菜单，无需翻到底即可直建。
 - 四端（Codex / Antigravity / DSH / Browser）全部接入同一套通用卡片：支持列出包含 0 会话在内的全部项目，并在每个项目分组末尾就地提供新建窗口选项。
 - 最近活跃的那条带橙色标记；新窗口单独置顶。
 - 卡片 10 分钟没人理会自动过期收起，避免堆积。

@@ -61,8 +61,8 @@ def log(leg: str, target: str, state: str, reason: str, **extra) -> None:
         row = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "leg": leg,
                "target": target, "state": state, "reason": reason}
         row.update(extra or {})
-        with open(HISTORY, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        import safe_write
+        safe_write.append_text(str(HISTORY), json.dumps(row, ensure_ascii=False) + "\n")
     except Exception:
         pass
 

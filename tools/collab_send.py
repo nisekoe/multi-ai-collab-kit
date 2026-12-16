@@ -30,6 +30,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import origin_envelope as OE  # noqa: E402
+import msg_envelope as ME  # noqa: E402
 
 PLATFORM_META = {
     "dsh": {
@@ -39,8 +40,8 @@ PLATFORM_META = {
     },
     "codex": {
         "adapter": "tools/send_codex.py",
-        "summary": "CLI / 桌面端 Codex（新建默认 codex_direct 一键直投，续聊默认 queue 非阻塞追加）",
-        "fallback": "创建前环境失败回退 codex_draft 前台草稿；桌面未开时可用 --mode sync",
+        "summary": "本机 Codex Host（默认 auto，也可用 steer 或 queue）",
+        "fallback": "Host 不可用时停止，结果未知时按消息号核对",
     },
     "antigravity": {
         "adapter": "tools/antigravity_adapter.py / tools/ask_card.py",
@@ -79,7 +80,7 @@ PLATFORM_ALIASES = {
 
 LOCAL_HOST_ALIASES = {
     "dsh": {"local", "localhost", "desktop", "harbor"},
-    "codex": {"local", "localhost", "codex"},
+    "codex": {"local"},
     "antigravity": {"local", "localhost", "antigravity"},
     "browser": {"local", "localhost", "browser", "cloud"},
     "remote": {"local", "localhost", "remote", "cloud"},
@@ -93,6 +94,8 @@ def parse_target_spec(raw_to: str) -> tuple[str, str, str]:
     spec = str(raw_to or "").strip()
     if not spec:
         raise ValueError("--to 不能为空")
+    if spec.lower().startswith(("codex/", "codex:", "gpt/", "gpt:")):
+        spec = ME.normalize_addr(spec) or spec
     if "|" in spec:
         parts = spec.split("|")
         if len(parts) != 3 or any((not p.strip()) or any(c.isspace() for c in p) for p in parts):
@@ -131,6 +134,8 @@ def build_delegate_command(
     cwd: str = "",
     project: str = "",
     mode: str = "",
+    nonce: str = "",
+    result_file: str = "",
     new_chat: bool = False,
     ask: bool = False,
     wait_sec: float = 0.0,
@@ -179,8 +184,25 @@ def build_delegate_command(
 
     if platform == "codex":
         cmd = [py, str(HERE / "send_codex.py"), "--file", str(body_file)]
-        codex_mode = mode if mode in ("queue", "sync") else "queue"
-        cmd += ["--mode", codex_mode]
+        if host_id and host_id != "local":
+            raise ValueError("Codex Host 仅支持本机地址")
+        if mode not in ("", "auto", "steer", "queue"):
+            raise ValueError("Codex Host 模式仅支持 auto、steer 或 queue")
+        if sum(map(bool, (new_chat, reply_to, target_id, browser_title, ask))) > 1:
+            raise ValueError("Codex 目标互斥，请只选一种定位方式")
+        if project and target_id:
+            raise ValueError("不能同时指定项目和精确会话")
+        if reply_to and (confirmed or project):
+            raise ValueError("回信按原地址投递，不能同时指定项目或确认新目标")
+        if browser_title and not confirmed:
+            raise ValueError("按标题投递需要当轮明确点名 --confirmed")
+        cmd += ["--mode", mode or "auto"]
+        if from_agent:
+            cmd += ["--peer-agent", from_agent]
+        if nonce:
+            cmd += ["--nonce", nonce]
+        if result_file:
+            cmd += ["--result-file", result_file]
         if project:
             cmd += ["--project", project]
         if new_chat:
@@ -188,24 +210,26 @@ def build_delegate_command(
             if cwd:
                 cmd += ["--new-cwd", cwd]
         elif reply_to:
-            cmd += ["--reply-to", reply_to]
+            route = ME.split_addr(reply_to)
+            if route.get("leg") != "codex" or route.get("hostId") != "local":
+                raise ValueError("回信必须指定 codex/local/<会话号>")
+            cmd += ["--reply-to", ME.cli_safe_addr(reply_to)]
         elif confirmed and target_id:
             cmd += ["--thread", target_id, "--confirmed"]
         elif confirmed and browser_title:
             cmd += ["--window-title", browser_title, "--confirmed"]
-        elif confirmed and project:
+        elif confirmed and project and not target_id:
             cmd.append("--confirmed")
         elif target_id:
-            # 仅传 --thread 而不自动伪造 --confirmed；若已绑定 --task 可按原闸复核
             cmd += ["--thread", target_id]
-            if task_id:
-                cmd += ["--task", task_id]
-        elif task_id:
+        elif ask or not task_id:
+            cmd.append("--ask")
+        if task_id:
             cmd += ["--task", task_id]
-        elif ask:
-            cmd.append("--ask")
-        else:
-            cmd.append("--ask")
+        if "--ask" in cmd and cwd:
+            cmd += ["--new-cwd", cwd]
+        elif cwd and not new_chat:
+            cmd += ["--expected-cwd", cwd]
         if from_addr:
             cmd += ["--from-addr", from_addr]
         if no_reply:
@@ -314,12 +338,14 @@ def main(argv=None) -> int:
     ap.add_argument("--target-id", default="", help="显式目标会话 ID / 窗口标识（覆盖 --to 里的第三段）")
     ap.add_argument("--reply-to", default="", help="Codex 回程地址（如 codex|local|<thread_id>）")
     ap.add_argument("--confirmed", action="store_true", help="显式声明人类当轮已点名确认该目标窗口（不传则走原绑定闸核验）")
-    ap.add_argument("--from-agent", default="", help="发件同僚角色名（自动幂等封装首行 ORIGIN 信任名牌）")
+    ap.add_argument("--nonce", default="", help="Codex Host 消息号")
+    ap.add_argument("--result-file", default="", help="Codex Host 结构化回执文件")
+    ap.add_argument("--from-agent", "--peer-agent", default="", help="发件同僚角色名（自动幂等封装首行 ORIGIN 信任名牌）")
     ap.add_argument("--from-addr", default="", help="完整回程地址（如 antigravity|local|<id>；内部自动同步到 KIT_FROM_ADDR）")
     ap.add_argument("--task-id", default="", help="任务号（用于绑定/复用会话或远端任务包）")
     ap.add_argument("--cwd", default="", help="新建对话的工作目录（主要供 codex / antigravity / dsh --new 使用）")
     ap.add_argument("--project", default="", help="按项目/工作区名或 ID 定位目标（codex / antigravity / dsh 通用，配 --new 直建或配 --confirmed 直投）")
-    ap.add_argument("--mode", default="", help="投递模式（dsh: steer/queue；codex: queue/sync）")
+    ap.add_argument("--mode", default="", help="投递模式（dsh: steer/queue；codex: auto/steer/queue）")
     ap.add_argument("--new", "--new-window", dest="new", action="store_true", help="新建对话并投递首条（dsh / codex / antigravity / browser）")
     ap.add_argument("--allow-new", action="store_true", help="配合 browser --new 显式确认允许新建对话")
     ap.add_argument("--no-reply", action="store_true", help="显式声明无需跨窗回信（回信卡标「无需回信」且不附回传命令；默认完成后回传原窗）")
@@ -352,13 +378,19 @@ def main(argv=None) -> int:
         print(f"参数错误：{exc}", file=sys.stderr)
         return 2
 
+    if platform == "codex" and inline_id and args.target_id.strip() not in ("", inline_id):
+        print("参数错误：两个 Codex 目标不一致", file=sys.stderr)
+        return 2
     target_id = args.target_id.strip() or inline_id
     body = _load_body(args.text, args.file)
     if not body:
         print("参数错误：必须提供 --text 或 --file，且正文不能为空", file=sys.stderr)
         return 2
 
-    if args.from_agent:
+    if platform == "codex" and args.reply_to and (args.new or args.ask):
+        print("参数错误：回信不能同时选窗或新建", file=sys.stderr)
+        return 2
+    if args.from_agent and platform != "codex":
         body = OE.wrap(body, OE.new_envelope(peer_agent=args.from_agent))
 
     tmp_path: Path | None = None
@@ -381,6 +413,8 @@ def main(argv=None) -> int:
             cwd=args.cwd.strip(),
             project=args.project.strip(),
             mode=args.mode.strip().lower(),
+            nonce=args.nonce.strip(),
+            result_file=args.result_file,
             new_chat=bool(args.new),
             ask=bool(args.ask),
             wait_sec=args.wait,
@@ -394,16 +428,19 @@ def main(argv=None) -> int:
         )
 
         if args.dry_run:
+            preview_id = target_id
+            if platform == "codex" and args.reply_to:
+                preview_id = ME.split_addr(args.reply_to.strip())["sessionId"]
             plan = {
                 "ok": True,
                 "dry_run": True,
                 "platform": platform,
                 "adapter": PLATFORM_META[platform]["adapter"],
                 "host_id": host_id,
-                "target_id": target_id,
+                "target_id": preview_id,
                 "confirmed": bool(args.confirmed),
                 "from_agent": args.from_agent.strip(),
-                "origin_wrapped": bool(args.from_agent),
+                "origin_wrapped": bool(args.from_agent) and platform != "codex",
                 "command": cmd,
                 "env_overrides": env_extra,
                 "body_preview": body[:240],
@@ -412,7 +449,7 @@ def main(argv=None) -> int:
                 print(json.dumps(plan, ensure_ascii=False, indent=2))
             else:
                 print(f"[试跑预览] 目标平台：{platform}（底层适配器：{plan['adapter']}）")
-                print(f"  目标会话：{target_id or '(未指定 / 按新建或选窗)'}")
+                print(f"  目标会话：{preview_id or '(未指定 / 按新建或选窗)'}")
                 print(f"  委托命令：{' '.join(cmd)}")
                 print(f"  正文首行：{body.splitlines()[0]}")
             return 0
@@ -459,6 +496,9 @@ def main(argv=None) -> int:
                 "stderr": proc.stderr,
             }, ensure_ascii=False, indent=2))
         return proc.returncode
+    except ValueError as exc:
+        print(f"参数错误：{exc}", file=sys.stderr)
+        return 2
     finally:
         if tmp_path is not None:
             try:
